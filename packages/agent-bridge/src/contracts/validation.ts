@@ -98,6 +98,17 @@ export const configSchema = z
     stateRoot: z.string().min(1).refine(isAbsolute),
     projects: z.array(projectSchema).min(1),
     engines: z.partialRecord(engineSchema, engineConfigSchema),
+    desktopProfiles: z
+      .array(
+        z.strictObject({
+          engine: z.enum(['zcode', 'antigravity']),
+          projectId: identity,
+          desktopProject: z.string().trim().min(1).max(256),
+          appVersion: identity
+        })
+      )
+      .max(128)
+      .optional(),
     clients: z.array(clientSchema).min(1),
     defaultCallerRef: identity.default('terminal'),
     timeoutMs: z.number().int().min(100).max(7200000).default(1800000),
@@ -111,7 +122,18 @@ export const configSchema = z
       if (new Set(entries.map((entry) => entry.id)).size !== entries.length)
         ctx.addIssue({ code: 'custom', message: `Duplicate ${name} identity`, path: [name] });
     }
-    if (!Object.keys(value.engines).length)
+    const profiles = new Set<string>();
+    for (const profile of value.desktopProfiles ?? []) {
+      const key = profile.engine + ':' + profile.projectId;
+      if (profiles.has(key) || !value.projects.some((p) => p.id === profile.projectId))
+        ctx.addIssue({
+          code: 'custom',
+          message: 'Duplicate or unregistered desktop profile',
+          path: ['desktopProfiles']
+        });
+      profiles.add(key);
+    }
+    if (!Object.keys(value.engines).length && !profiles.size)
       ctx.addIssue({ code: 'custom', message: 'No engines configured', path: ['engines'] });
     for (const [engine, config] of Object.entries(value.engines)) {
       if (engine !== 'codex' && config.codexTransport !== undefined)

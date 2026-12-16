@@ -4,6 +4,7 @@ import {
   copyFile,
   lstat,
   mkdir,
+  open,
   readFile,
   readdir,
   readlink,
@@ -11,6 +12,7 @@ import {
   rm,
   symlink
 } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import type { ProjectConfig, TaskSpec } from '../contracts/validation.js';
 import { BridgeError } from '../contracts/errors.js';
@@ -66,9 +68,31 @@ async function treeInventory(root: string): Promise<string[]> {
   return names.sort();
 }
 
-async function captureEntry(root: string, path: string, tree: string): Promise<Entry | undefined> {
+// Limit concurrent filesystem work and preserve the sorted Git inventory order.
+async function scanFiles<T, R>(items: T[], visit: (value: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = [];
+  for (let i = 0; i < items.length; i += 4)
+    results.push(...(await Promise.all(items.slice(i, i + 4).map(visit))));
+  return results;
+}
+
+async function hashFile(path: string) {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const hash = createHash('sha256');
+    const stat = await handle.stat();
+    if (stat.size <= 1024 * 1024) hash.update(await handle.readFile());
+    else
+      for await (const chunk of handle.createReadStream({ autoClose: false })) hash.update(chunk);
+    return hash.digest('hex');
+  } finally {
+    await handle.close();
+  }
+}
+
+async function captureEntry(root: string, path: string, tree?: string): Promise<Entry | undefined> {
   const source = join(root, path);
-  const destination = join(tree, path);
+  const destination = tree && join(tree, path);
   if (!inside(root, source) || path.split('/').includes('.git'))
     throw new BridgeError('WORKSPACE_ESCAPE', 'Git inventory escaped the workspace');
   const blockedBy = await unsafeAncestor(root, source);
@@ -79,10 +103,10 @@ async function captureEntry(root: string, path: string, tree: string): Promise<E
     throw error;
   });
   if (!stat) return undefined;
-  await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
+  if (destination) await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
   if (stat.isSymbolicLink()) {
     const linkTarget = await readlink(source);
-    await symlink(linkTarget, destination);
+    if (destination) await symlink(linkTarget, destination);
     return {
       path,
       kind: 'symlink',
@@ -97,34 +121,40 @@ async function captureEntry(root: string, path: string, tree: string): Promise<E
       'UNSUPPORTED_WORKSPACE_ENTRY',
       'Snapshot requires regular files or symlink entries; submodules and special files are not supported'
     );
-  await copyFile(source, destination);
-  await chmod(destination, stat.mode & 0o777);
+  if (destination) {
+    await copyFile(source, destination);
+    await chmod(destination, stat.mode & 0o777);
+  }
+  const sha256 = await hashFile(destination ?? source);
   const after = await lstat(source);
-  if (stat.size !== after.size || stat.mtimeMs !== after.mtimeMs || stat.ino !== after.ino)
+  if (
+    stat.size !== after.size ||
+    stat.mtimeMs !== after.mtimeMs ||
+    stat.ino !== after.ino ||
+    stat.ctimeMs !== after.ctimeMs ||
+    stat.mode !== after.mode
+  )
     throw new BridgeError(
       'WORKSPACE_CHANGED',
       'Workspace changed during snapshot; preserve evidence and retry inspection'
     );
-  const bytes = await readFile(destination);
   return {
     path,
     kind: 'file',
     mode: stat.mode & 0o777,
-    sha256: hashBytes(bytes),
-    size: bytes.byteLength
+    sha256,
+    size: stat.size
   };
 }
-export async function captureSnapshot(
-  taskRoot: string,
+// A read-only check still hashes every file and Git binding, but never copies a tree.
+export async function fingerprintSnapshot(
   root: string,
   workingDirectory: string,
   repoRoot: string,
   project: Pick<ProjectConfig, 'id' | 'permissionProfile' | 'verifications'>,
-  spec: TaskSpec
+  spec: TaskSpec,
+  tree?: string
 ): Promise<Snapshot> {
-  const snapshots = await stateDirectory(taskRoot, 'snapshots');
-  const temporary = await stateDirectory(snapshots, `pending-${randomUUID()}`);
-  const tree = await stateDirectory(temporary, 'tree');
   const before = await gitState(root);
   const names = [
     ...new Set(
@@ -133,11 +163,9 @@ export async function captureSnapshot(
         .filter(Boolean)
     )
   ].sort();
-  const entries: Entry[] = [];
-  for (const path of names) {
-    const entry = await captureEntry(root, path, tree);
-    if (entry) entries.push(entry);
-  }
+  const entries = (await scanFiles(names, (path) => captureEntry(root, path, tree))).filter(
+    (entry): entry is Entry => entry !== undefined
+  );
   const after = await gitState(root);
   if (canonical(before) !== canonical(after))
     throw new BridgeError('WORKSPACE_CHANGED', 'Git metadata changed during snapshot');
@@ -152,7 +180,20 @@ export async function captureSnapshot(
     verifications: project.verifications,
     taskSpec: spec
   };
-  const snapshot = { snapshotId: digest(body), ...body };
+  return { snapshotId: digest(body), ...body };
+}
+export async function captureSnapshot(
+  taskRoot: string,
+  root: string,
+  workingDirectory: string,
+  repoRoot: string,
+  project: Pick<ProjectConfig, 'id' | 'permissionProfile' | 'verifications'>,
+  spec: TaskSpec
+): Promise<Snapshot> {
+  const snapshots = await stateDirectory(taskRoot, 'snapshots');
+  const temporary = await stateDirectory(snapshots, `pending-${randomUUID()}`);
+  const tree = await stateDirectory(temporary, 'tree');
+  const snapshot = await fingerprintSnapshot(root, workingDirectory, repoRoot, project, spec, tree);
   await atomicWrite(join(temporary, 'snapshot.json'), canonical(snapshot) + '\n');
   const destination = join(snapshots, snapshot.snapshotId);
   try {
@@ -198,21 +239,21 @@ export async function verifySnapshot(taskRoot: string, snapshot: Snapshot): Prom
       'BASELINE_CORRUPT',
       'Snapshot tree contains missing or unmanifested entries'
     );
-  for (const entry of snapshot.entries) {
+  await scanFiles(snapshot.entries, async (entry) => {
     const path = resolve(tree, entry.path);
-    if (entry.kind === 'blocked') continue;
+    if (entry.kind === 'blocked') return;
     if (!inside(tree, path) || (await unsafeAncestor(tree, path)))
       throw new BridgeError('BASELINE_CORRUPT', 'Snapshot entry escaped the immutable tree');
     const stat = await lstat(path);
-    const bytes =
+    const sha256 =
       entry.kind === 'symlink' && stat.isSymbolicLink()
-        ? await readlink(path)
+        ? hashBytes(await readlink(path))
         : entry.kind === 'file' && stat.isFile()
-          ? await readFile(path)
+          ? await hashFile(path)
           : null;
-    if (bytes === null || hashBytes(bytes) !== entry.sha256 || (stat.mode & 0o777) !== entry.mode)
+    if (sha256 !== entry.sha256 || (stat.mode & 0o777) !== entry.mode)
       throw new BridgeError('BASELINE_CORRUPT', 'Snapshot file bytes or mode changed');
-  }
+  });
 }
 export async function readBaseline(taskRoot: string, id: string): Promise<Snapshot> {
   const path = join(taskRoot, 'baseline.json');

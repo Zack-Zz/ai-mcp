@@ -24,7 +24,9 @@ import { Journal, digest, assertOwnedFile } from '../runtime/journal.js';
 import { createAdapters } from '../adapters/index.js';
 import { inspectWorkspace, prepareWorkspace, captureDelivery } from '../workspaces/index.js';
 import { RunLog } from '../runtime/run-log.js';
+import { verificationIdle } from '../workspaces/verification.js';
 import { confirmStopped } from '../runtime/recovery.js';
+import { DesktopCoordinator } from './desktop.js';
 import { executeTask } from './execution.js';
 
 import type { WorkspacePort } from './ports.js';
@@ -93,12 +95,21 @@ export class BridgeApplication {
     { identity: string; version: string | null; capabilities: string[] }
   >();
 
+  private readonly desktop: DesktopCoordinator;
   private constructor(
     private readonly config: BridgeConfig,
     private readonly journal: Journal,
     private readonly adapters: ReadonlyMap<EngineId, EngineAdapter>,
     private readonly workspace: WorkspacePort
-  ) {}
+  ) {
+    this.desktop = new DesktopCoordinator(config, journal, {
+      serialize: (action) => this.serialize(action),
+      nativeBusy: (root) =>
+        [...this.tasks.values()].some(
+          (task) => !terminal.has(task.state) && task.workspaceRoot === root
+        )
+    });
+  }
 
   public static async open(
     config: BridgeConfig,
@@ -170,6 +181,7 @@ export class BridgeApplication {
           }
         });
     }
+    await app.desktop.open();
     return app;
   }
 
@@ -212,6 +224,7 @@ export class BridgeApplication {
     if (this.closing) throw new BridgeError('SERVICE_UNAVAILABLE', 'Runtime is closing');
     if (this.failure) throw this.failure;
     const caller = this.caller(callerRef);
+    if (operation.startsWith('desktop.')) return this.desktop.dispatch(caller, operation, input);
     if (operation === 'engine.list') {
       parse(z.strictObject({}), input);
       const engines = await Promise.all(
@@ -283,15 +296,19 @@ export class BridgeApplication {
       };
     }
     if (operation === 'task.watch') return this.watch(caller, input);
-    if (operation === 'artifact.list')
+    if (operation === 'artifact.list') {
+      const args = parse(
+        z.strictObject({ taskId: taskIdSchema, coordinatorSessionId: z.string().optional() }),
+        input
+      );
+      const artifacts = this.artifacts(caller, args.taskId, args.coordinatorSessionId);
       return {
-        artifacts: this.task(caller, parse(getSchema, input).taskId)
-          .deliveries.flatMap((delivery) => delivery.artifacts)
-          .map(({ path, ...artifact }) => {
-            void path;
-            return artifact;
-          })
+        artifacts: artifacts.map(({ path, ...entry }) => {
+          void path;
+          return entry;
+        })
       };
+    }
     if (operation === 'artifact.read') return this.readArtifact(caller, input);
     throw new BridgeError('INVALID_ARGUMENT', `Unknown operation ${operation}`);
   }
@@ -418,6 +435,12 @@ export class BridgeApplication {
   }
   private async recover(task: TaskRecord, cancel: boolean): Promise<TaskRecord> {
     const run = task.runs.at(-1);
+    if (!(await verificationIdle(this.config.stateRoot)))
+      throw new BridgeError(
+        'VERIFICATION_STOP_UNKNOWN',
+        'Confirm the previous verification group has exited before releasing a workspace',
+        'unknown'
+      );
     await confirmStopped(run, cancel);
     if (!run)
       throw new BridgeError('EXECUTION_UNKNOWN', 'Previous run record is missing', 'unknown');
@@ -472,7 +495,7 @@ export class BridgeApplication {
     const occupied = [...this.tasks.values()].some(
       (task) => !terminal.has(task.state) && task.workspaceRoot === inspected.repoRoot
     );
-    if (args.workspacePolicy === 'existing' && occupied)
+    if (args.workspacePolicy === 'existing' && (occupied || this.desktop.busy(inspected.repoRoot)))
       throw new BridgeError(
         'WORKSPACE_BUSY',
         'Existing workspace already belongs to an active or unresolved task'
@@ -574,6 +597,7 @@ export class BridgeApplication {
     await this.ready(caller, task.engine, 'continue', task.permissionProfile);
     if (this.closing) throw new BridgeError('SERVICE_UNAVAILABLE', 'Runtime is closing');
     if (
+      this.desktop.busy(task.workspaceRoot) ||
       [...this.tasks.values()].some(
         (other) =>
           other.taskId !== task.taskId &&
@@ -718,25 +742,31 @@ export class BridgeApplication {
       state: this.tasks.get(args.taskId)!.state
     };
   }
+  private artifacts(caller: Caller, taskId: string, session?: string) {
+    return (
+      this.desktop.artifacts(caller, taskId, session) ??
+      this.task(caller, taskId).deliveries.flatMap((delivery) => delivery.artifacts)
+    );
+  }
   private async readArtifact(caller: Caller, input: unknown): Promise<unknown> {
     const args = parse(
       z.strictObject({
         taskId: taskIdSchema,
+        coordinatorSessionId: z.string().optional(),
         artifactId: z.string().min(1).max(128),
         offset: z.number().int().min(0).default(0),
         limit: z.number().int().min(1).max(65536).default(16384)
       }),
       input
     );
-    const task = this.task(caller, args.taskId);
-    const artifact = task.deliveries
-      .flatMap((delivery) => delivery.artifacts)
-      .find((entry) => entry.artifactId === args.artifactId);
+    const artifact = this.artifacts(caller, args.taskId, args.coordinatorSessionId).find(
+      (entry) => entry.artifactId === args.artifactId
+    );
     if (!artifact)
       throw new BridgeError('ARTIFACT_NOT_FOUND', 'Artifact is not registered to this task');
     await assertOwnedFile(artifact.path);
     const path = await realpath(artifact.path);
-    const root = await realpath(join(this.config.stateRoot, 'tasks', task.taskId));
+    const root = await realpath(join(this.config.stateRoot, 'tasks', args.taskId));
     const rel = relative(root, path);
     if (rel.startsWith('..') || isAbsolute(rel))
       throw new BridgeError('ARTIFACT_NOT_FOUND', 'Artifact escaped its task state');
@@ -776,22 +806,34 @@ export class BridgeApplication {
     if (this.closePromise) return this.closePromise;
     this.closing = true;
     this.closePromise = (async () => {
-      for (const taskId of this.pending.keys()) {
-        const task = this.tasks.get(taskId);
-        if (task) await this.serialize(() => this.save({ ...task, state: 'cancelled' }));
+      const closing = [this.desktop.close()];
+      for (const active of this.active.values()) {
+        active.controller.abort();
+        closing.push(
+          active.done,
+          Promise.resolve().then(() => active.handle?.interrupt())
+        );
       }
-      this.pending.clear();
-      this.active.forEach((active) => active.controller.abort());
-      await Promise.allSettled(
-        [...this.active.values()].map(async (active) => {
-          await active.handle?.interrupt();
-          await active.done;
+      closing.push(
+        this.serialize(async () => {
+          for (const taskId of this.pending.keys()) {
+            const task = this.tasks.get(taskId);
+            if (task?.state === 'queued') await this.save({ ...task, state: 'cancelled' });
+            this.pending.delete(taskId);
+          }
         })
       );
+      // A persistence failure on one adapter must never skip shutdown on the others.
+      const drained = await Promise.allSettled(closing);
       await this.mutation;
-      await this.journal.flush();
-      this.changes.emit('change');
-      this.changes.removeAllListeners();
+      try {
+        await this.journal.flush();
+      } finally {
+        this.changes.emit('change');
+        this.changes.removeAllListeners();
+      }
+      const failure = drained.find((result) => result.status === 'rejected');
+      if (failure) throw failure.reason;
     })();
     return this.closePromise;
   }

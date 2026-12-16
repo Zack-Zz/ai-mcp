@@ -45,14 +45,17 @@ export async function stateDirectory(root: string, ...parts: string[]): Promise<
     if (!part || part === '.' || part === '..' || part.includes('/') || part.includes('\\'))
       throw new BridgeError('STATE_UNSAFE', 'Unsafe state directory member');
     current = join(current, part);
-    try {
-      const stat = await lstat(current);
-      if (!stat.isDirectory() || stat.isSymbolicLink())
-        throw new BridgeError('STATE_UNSAFE', 'State directory must not follow links');
-    } catch (error) {
+    // Different roots may initialize the shared tasks directory concurrently.
+    // Verify the winner as well, including a path inserted between lstat and mkdir.
+    const stat = await lstat(current).catch(async (error) => {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      await mkdir(current, { mode: 0o700 });
-    }
+      await mkdir(current, { mode: 0o700 }).catch((conflict) => {
+        if ((conflict as NodeJS.ErrnoException).code !== 'EEXIST') throw conflict;
+      });
+      return lstat(current);
+    });
+    if (!stat.isDirectory() || stat.isSymbolicLink())
+      throw new BridgeError('STATE_UNSAFE', 'State directory must not follow links');
   }
   return current;
 }

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
@@ -18,7 +18,12 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import type { ProjectConfig, TaskSpec } from '../src/contracts/validation.js';
 import type { TaskRecord } from '../src/contracts/types.js';
-import { inspectWorkspace, prepareWorkspace, captureDelivery } from '../src/workspaces/index.js';
+import {
+  inspectWorkspace,
+  prepareWorkspace,
+  captureDelivery,
+  inspectDesktopInputs
+} from '../src/workspaces/index.js';
 
 const run = promisify(execFile);
 const verifierFixture = fileURLToPath(
@@ -95,6 +100,8 @@ beforeEach(async () => {
 afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
+
+vi.mock('../src/runtime/memory-pressure.js', () => ({ memoryPressure: async () => 'normal' }));
 
 describe('workspace read-only preflight and immutable baseline', () => {
   it('resolves the actual Git root and exact HEAD without creating state', async () => {
@@ -490,4 +497,83 @@ describe('workspace authorization and delivery evidence', () => {
       { code: 'STATE_UNSAFE' }
     );
   });
+});
+
+describe('desktop verification input evidence', () => {
+  it('inspects current changes against the original task baseline', async () => {
+    const workspace = await prepareWorkspace(state, project, 'existing', 'task1', spec);
+    await writeFile(join(repo, 'src/file.txt'), 'updated');
+    const inspected = await inspectDesktopInputs(state, task(workspace));
+    expect(inspected.changed).toEqual(['src/file.txt']);
+    expect(inspected.outOfScope).toEqual([]);
+    expect(inspected.snapshotId).not.toBe(workspace.baselineSnapshotId);
+    await expect(
+      inspectDesktopInputs(state, { ...task(workspace), projectId: 'wrong' })
+    ).rejects.toMatchObject({ code: 'INVALID_TASK_BINDING' });
+  });
+  it('does not execute a verifier after an out-of-scope edit', async () => {
+    project.verifications = [
+      {
+        id: 'marker',
+        command: process.execPath,
+        args: ['-e', "process.stdout.write('EXECUTED')"],
+        timeoutMs: 2000
+      }
+    ];
+    const selected = { ...spec, verificationIds: ['marker'] };
+    const workspace = await prepareWorkspace(state, project, 'existing', 'task1', selected);
+    await writeFile(join(repo, 'outside.txt'), 'outside');
+    const delivery = await captureDelivery(state, task(workspace, selected), 'run1', {
+      stdout: '',
+      stderr: '',
+      result: {}
+    });
+    expect(delivery.outOfScope).toContain('outside.txt');
+    expect(delivery.verifications.some((v) => v.stdout.includes('EXECUTED'))).toBe(false);
+  });
+  it('retains failed evidence when a verifier changes source input', async () => {
+    project.verifications = [
+      {
+        id: 'mutate',
+        command: process.execPath,
+        args: ['-e', "require('fs').writeFileSync('src/file.txt','changed during test')"],
+        timeoutMs: 2000
+      }
+    ];
+    const selected = { ...spec, verificationIds: ['mutate'] };
+    const workspace = await prepareWorkspace(state, project, 'existing', 'task1', selected);
+    const delivery = await captureDelivery(state, task(workspace, selected), 'run1', {
+      stdout: '',
+      stderr: '',
+      result: {}
+    });
+    expect(
+      delivery.verifications.some((v) => v.exitCode !== 0 && v.stderr.includes('INPUT_CHANGED'))
+    ).toBe(true);
+  });
+});
+
+it('checks current input bytes without storing transient trees between baseline and delivery', async () => {
+  const workspace = await prepareWorkspace(state, project, 'existing', 'task1', spec);
+  const { readdir } = await import('node:fs/promises');
+  const snapshots = join(state, 'tasks', 'task1', 'snapshots');
+  await writeFile(join(repo, 'src/file.txt'), 'modified\n');
+  const current = await inspectDesktopInputs(state, task(workspace));
+  expect(current.snapshotId).not.toBe(workspace.baselineSnapshotId);
+  expect(current.changed).toEqual(['src/file.txt']);
+  expect(await readdir(snapshots)).toEqual([workspace.baselineSnapshotId]);
+  const final = await captureDelivery(state, task(workspace), 'r', {
+    stdout: '',
+    stderr: '',
+    result: null
+  });
+  expect(final.snapshotId).toBe(current.snapshotId);
+});
+
+it('admits independently reserved roots during concurrent first use of the state directory', async () => {
+  const { stateDirectory } = await import('../src/workspaces/paths.js');
+  await mkdir(state, { mode: 0o700 });
+  const requests = Array.from({ length: 8 }, (_, i) => stateDirectory(state, 'tasks', 'task' + i));
+  const results = await Promise.allSettled(requests);
+  expect(results.filter((r) => r.status === 'rejected')).toEqual([]);
 });

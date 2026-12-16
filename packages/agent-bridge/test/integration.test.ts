@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import type { TaskRecord, OperationReply } from '../src/contracts/types.js';
 const execute = promisify(execFile);
+const pressureFixture = new URL('./fixtures/normal-memory.mjs', import.meta.url).href;
 const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
 const loader = createRequire(import.meta.url).resolve('tsx/esm');
 async function call(
@@ -17,7 +18,16 @@ async function call(
   const child = spawn(
     process.execPath,
     ['--import', loader, cli, ...args, '--config', configPath, '--json'],
-    { stdio: ['ignore', 'pipe', 'pipe'], shell: false }
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: false,
+      env: {
+        ...process.env,
+        NODE_OPTIONS: [process.env.NODE_OPTIONS, '--import=' + pressureFixture]
+          .filter(Boolean)
+          .join(' ')
+      }
+    }
   );
   let stdout = '';
   let stderr = '';

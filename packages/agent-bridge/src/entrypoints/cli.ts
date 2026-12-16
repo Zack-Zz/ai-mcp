@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { desktopVerbs } from '../contracts/desktop.js';
 import { open } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { resolve, join } from 'node:path';
@@ -28,6 +29,7 @@ export type CliCommand = {
   callerRef?: string;
 };
 const commandOptions: Record<string, string[]> = {
+  ...Object.fromEntries(desktopVerbs.map((verb) => [`desktop.${verb}`, ['spec-file']])),
   'engine.list': [],
   preflight: ['engine', 'project', 'spec-file', 'workspace-policy', 'independent-session'],
   'task.start': [
@@ -111,6 +113,9 @@ export function parseCommand(argv: string[]): CliCommand {
   };
 }
 const examples: Record<string, string> = {
+  ...Object.fromEntries(
+    desktopVerbs.map((verb) => [`desktop.${verb}`, `desktop ${verb} --spec-file - --json`])
+  ),
   'engine.list': 'engine list --json',
   preflight: 'preflight --engine codex --project sample --json',
   'task.start':
@@ -199,6 +204,35 @@ async function argumentsFor(
   stdin: InputStream
 ): Promise<Record<string, unknown>> {
   const operation = command.operation;
+  if (operation.startsWith('desktop.')) {
+    if (command.positionals.length)
+      throw new BridgeError('INVALID_ARGUMENT', 'Desktop operations accept JSON input only');
+    let body: unknown;
+    try {
+      body = JSON.parse(await readInput(value(command, 'spec-file', true)!, stdin));
+    } catch (error) {
+      if (error instanceof BridgeError) throw error;
+      throw new BridgeError('INVALID_ARGUMENT', 'Desktop input must be valid JSON');
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body))
+      throw new BridgeError('INVALID_ARGUMENT', 'Desktop input must be an object');
+    if (Object.hasOwn(body, 'coordinatorSessionId') || Object.hasOwn(body, 'replayOnly'))
+      throw new BridgeError(
+        'INVALID_ARGUMENT',
+        'Coordinator identity and replay mode come from the host'
+      );
+    const coordinatorSessionId = process.env.CODEX_THREAD_ID;
+    if (!coordinatorSessionId || !/^[A-Za-z0-9_.:-]{1,128}$/.test(coordinatorSessionId))
+      throw new BridgeError('AUTH_REQUIRED', 'A current Codex host session is required');
+    const desktopArgs = body as Record<string, unknown>;
+    if (
+      !['desktop.preflight', 'desktop.get', 'desktop.watch'].includes(operation) &&
+      (typeof desktopArgs.requestId !== 'string' ||
+        !/^[A-Za-z0-9_.:-]{1,128}$/.test(desktopArgs.requestId))
+    )
+      throw new BridgeError('INVALID_ARGUMENT', 'Desktop mutations require a stable requestId');
+    return { ...desktopArgs, coordinatorSessionId };
+  }
   const needsTask = ['task.get', 'task.watch', 'task.continue', 'task.cancel'].includes(operation);
   const count = needsTask || operation === 'artifact.read' ? 1 : 0;
   if (command.positionals.length !== count)
@@ -246,7 +280,9 @@ async function argumentsFor(
     put('cursor', value(command, 'cursor'));
     put('waitMs', number(command, 'wait-ms', 50000));
   }
-  if (operation.startsWith('artifact.')) put('taskId', value(command, 'task', true));
+  if (operation.startsWith('artifact.')) {
+    put('taskId', value(command, 'task', true));
+  }
   if (operation === 'artifact.read') {
     put('artifactId', command.positionals[0]);
     put('offset', number(command, 'offset', Number.MAX_SAFE_INTEGER));
@@ -278,7 +314,7 @@ async function receipt(
   callerRef: string,
   operation: string,
   args: Record<string, unknown>
-): Promise<string> {
+): Promise<{ path: string; replayOnly: boolean }> {
   const id = args.requestId;
   if (typeof id !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(id))
     throw new BridgeError('INVALID_ARGUMENT', 'Invalid requestId');
@@ -297,13 +333,23 @@ async function receipt(
     await writeExclusive(path, JSON.stringify(body));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    if (digest(JSON.parse(await readPrivate(path))) !== digest(body))
+    const saved = JSON.parse(await readPrivate(path)) as typeof body;
+    if (digest(saved) !== digest(body)) {
+      // A changed config may recover an already recorded desktop request, but
+      // must never turn a local pre-dispatch receipt into a new operation.
+      if (
+        operation.startsWith('desktop.') &&
+        typeof saved?.configHash === 'string' &&
+        digest({ ...body, configHash: saved.configHash }) === digest(saved)
+      )
+        return { path, replayOnly: true };
       throw new BridgeError(
         'IDEMPOTENCY_CONFLICT',
         'Saved operation receipt differs; recover with the original requestId and arguments'
       );
+    }
   }
-  return path;
+  return { path, replayOnly: false };
 }
 export type CliOptions = {
   stdin?: InputStream;
@@ -338,6 +384,7 @@ export async function runCli(argv: string[], options: CliOptions = {}): Promise<
       return 0;
     }
     const args = await argumentsFor(command, options.stdin ?? process.stdin);
+    if (operation.startsWith('desktop.') && typeof args.requestId === 'string') id = args.requestId;
     const configured = command.configPath ?? process.env.AGENT_BRIDGE_CONFIG;
     if (!configured)
       throw new BridgeError(
@@ -355,13 +402,25 @@ export async function runCli(argv: string[], options: CliOptions = {}): Promise<
     const callerRef = command.callerRef ?? config.defaultCallerRef;
     if (!config.clients.some((client) => client.id === callerRef))
       throw new BridgeError('AUTH_REQUIRED', 'Select a configured caller identity');
+    const origin = config.clients.find((client) => client.id === callerRef);
+    if (
+      operation.startsWith('artifact.') &&
+      origin?.engine === 'codex' &&
+      origin.sessionId &&
+      process.env.CODEX_THREAD_ID
+    )
+      args.coordinatorSessionId = process.env.CODEX_THREAD_ID;
     if (['task.start', 'task.continue', 'task.cancel', 'runtime.stop'].includes(operation)) {
       id = value(command, 'request-id') ?? `req_${randomUUID()}`;
       args.requestId = id;
       if (operation === 'task.start') Object.assign(args, parseStart(args));
       const saved = await receipt(config, callerRef, operation, args);
       if (!value(command, 'request-id'))
-        stderr(`Saved requestId ${id}; recover with --request-id ${id}. Receipt: ${saved}\n`);
+        stderr(`Saved requestId ${id}; recover with --request-id ${id}. Receipt: ${saved.path}\n`);
+    }
+    if (operation.startsWith('desktop.') && id) {
+      const saved = await receipt(config, callerRef, operation, args);
+      if (saved.replayOnly) args.replayOnly = true;
     }
     if (operation === 'runtime.serve') {
       const server = await serveRuntime(config);

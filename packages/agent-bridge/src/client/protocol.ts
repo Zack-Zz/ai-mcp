@@ -1,8 +1,10 @@
+import { desktopVerbs } from '../contracts/desktop.js';
 import { BridgeError } from '../contracts/errors.js';
 import type { OperationReply } from '../contracts/types.js';
 
 export const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 export const OPERATIONS = new Set([
+  ...desktopVerbs.map((verb) => `desktop.${verb}`),
   'engine.list',
   'preflight',
   'task.start',

@@ -78,6 +78,7 @@ export type RunRecord = {
   error?: { code: string; message: string };
 };
 export type VerificationRecord = {
+  stopUnconfirmed?: boolean;
   id: string;
   command: string;
   args: string[];

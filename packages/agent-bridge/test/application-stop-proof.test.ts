@@ -168,3 +168,83 @@ describe('durable native stop requirement', () => {
       }
     });
 });
+
+it('keeps the native workspace in recovery when verifier termination is unknown', async () => {
+  const { harness, pause } = await import('./application-harness.js');
+  const h = await harness();
+  try {
+    const capture = h.workspace.capture;
+    vi.spyOn(h.workspace, 'capture').mockImplementationOnce(async (...args) => ({
+      ...(await capture(...args)),
+      verifications: [
+        {
+          id: 'check',
+          command: 'test',
+          args: [],
+          exitCode: null,
+          stdout: '',
+          stderr: 'VERIFICATION_STOP_UNKNOWN',
+          stopUnconfirmed: true,
+          durationMs: 1
+        }
+      ]
+    }));
+    const task = (await h.app.dispatch('origin', 'task.start', h.args)) as TaskRecord;
+    while (!h.outcomes.length) await pause();
+    h.outcomes[0]!({
+      status: 'completed',
+      message: 'done',
+      exitCode: 0,
+      executionDisposition: 'completed'
+    });
+    await h.app.idle();
+    await expect(
+      h.app.dispatch('origin', 'task.get', { taskId: task.taskId })
+    ).resolves.toMatchObject({
+      state: 'recovery_required',
+      attention: { code: 'VERIFICATION_STOP_UNKNOWN' }
+    });
+  } finally {
+    await h.cleanup();
+  }
+});
+
+it('drains native work even if desktop persistence fails during shutdown', async () => {
+  const { DesktopCoordinator } = await import('../src/application/desktop.js');
+  const { harness } = await import('./application-harness.js');
+  const h = await harness();
+  const launch = h.adapter.launch;
+  const interrupt = vi.fn();
+  const close = vi
+    .spyOn(DesktopCoordinator.prototype, 'close')
+    .mockRejectedValueOnce(new Error('fixture ENOSPC'));
+  vi.spyOn(h.adapter, 'launch').mockImplementation(async (...args) => {
+    const handle = await launch(...args);
+    return {
+      ...handle,
+      async interrupt() {
+        interrupt();
+        await handle.interrupt();
+      }
+    };
+  });
+  try {
+    const task = (await h.app.dispatch('origin', 'task.start', h.args)) as TaskRecord;
+    await vi.waitFor(() => expect(h.launches()).toBe(1));
+    await expect(h.app.close()).rejects.toThrow('fixture ENOSPC');
+    expect(interrupt).toHaveBeenCalledOnce();
+    const journal = await Journal.open(h.root);
+    const last = journal.records.filter((r) => r.type === 'task.changed').at(-1);
+    expect(last?.data).toMatchObject({ taskId: task.taskId, state: 'cancelled' });
+  } finally {
+    close.mockRestore();
+    h.outcomes.at(-1)?.({
+      status: 'cancelled',
+      message: 'cleanup',
+      exitCode: null,
+      executionDisposition: 'unknown'
+    });
+    await h.app.idle();
+    await rm(h.root, { recursive: true, force: true });
+  }
+});

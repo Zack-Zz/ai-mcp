@@ -195,16 +195,25 @@ export async function executeTask(
     }
   const verificationFailed = delivery?.verifications.some((result) => result.exitCode !== 0);
   const scopeFailed = !!delivery?.outOfScope.length;
-  const state: TaskState = stopUnconfirmed
-    ? 'recovery_required'
-    : executionFault
-      ? 'failed'
-      : controller.signal.aborted
-        ? 'cancelled'
-        : outcome.status === 'completed' && delivery && !verificationFailed && !scopeFailed
-          ? 'completed'
-          : 'failed';
-  if (state === 'recovery_required')
+  const verifierUnknown =
+    delivery?.verifications.some((record) => record.stopUnconfirmed) ||
+    attention?.code === 'VERIFICATION_STOP_UNKNOWN';
+  const state: TaskState =
+    stopUnconfirmed || verifierUnknown
+      ? 'recovery_required'
+      : executionFault
+        ? 'failed'
+        : controller.signal.aborted
+          ? 'cancelled'
+          : outcome.status === 'completed' && delivery && !verificationFailed && !scopeFailed
+            ? 'completed'
+            : 'failed';
+  if (verifierUnknown)
+    attention = {
+      code: 'VERIFICATION_STOP_UNKNOWN',
+      message: 'Verifier termination is unconfirmed; workspace lease is retained'
+    };
+  else if (state === 'recovery_required')
     attention = {
       code: 'EXECUTION_UNKNOWN',
       message: 'Native execution stop was not confirmed; workspace lease is retained'
@@ -230,7 +239,11 @@ export async function executeTask(
             }
           : {})
     });
-    if (!stopUnconfirmed && (state === 'completed' || outcome.status === 'cancelled')) {
+    if (
+      !stopUnconfirmed &&
+      !verifierUnknown &&
+      (state === 'completed' || outcome.status === 'cancelled')
+    ) {
       const probe = await host.adapters
         .get(initial.engine)!
         .probe(host.config.engines[initial.engine]!);

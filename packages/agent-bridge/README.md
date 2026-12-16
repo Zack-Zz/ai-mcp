@@ -222,3 +222,252 @@ v2 factory，目前验证协议 `2026-07-28`，legacy 明确拒绝。既有 v1 G
 保存真实 Codex→Claude（glm-5.3）新候选闭环、stdin 输入及具体终态边界。
 [开发收口记录](../../docs/reviews/2026-10-09-agent-bridge-development-delivery.md)
 记录本轮源码 review、最终工程验证和外部宿主限制。
+
+## Codex 协调 ZCode 和 Antigravity 桌面
+
+`desktop` 是宿主辅助执行通道。Codex 当前会话负责操作两个客户端的界面，
+Bridge 保存任务身份、依赖、消息回执、工作区占用和验证记录。后台服务不能
+直接调用仅在 Codex 当前会话中提供的电脑操作工具。原有 `engine/task`
+通道继续用于原生执行器，不能用其成功结果证明桌面会话可见或受控。
+
+发起会话必须来自现有受控配置，角色为 controller、engine 为 codex，配置的
+sessionId 与宿主提供的 `CODEX_THREAD_ID` 一致。CLI 自动从环境读取该值，
+请求 JSON 不得填写 coordinatorSessionId。环境变量及 caller 配置属于同一
+操作系统用户的信任边界，**CODEX_THREAD_ID 不是强身份认证**。不得为了通过
+检查伪造环境变量、复制其他会话的配置或 caller 凭据。以下配置中的占位值须
+在明确配置授权下绑定真实宿主信息，插件不会自动修改全局配置。
+
+### 配置示例
+
+```json
+{
+  "schemaVersion": 1,
+  "stateRoot": "/absolute/private/desktop-bridge-state",
+  "defaultCallerRef": "codex-origin",
+  "projects": [
+    {
+      "id": "sample-backend",
+      "repoRoot": "/absolute/sample/backend",
+      "permissionProfile": "workspace-write",
+      "verifications": [
+        {"id": "backend-unit", "command": "npm", "args": ["test"], "timeoutMs": 60000}
+      ]
+    },
+    {
+      "id": "sample-frontend",
+      "repoRoot": "/absolute/sample/frontend",
+      "permissionProfile": "workspace-write",
+      "verifications": [
+        {"id": "frontend-unit", "command": "npm", "args": ["test"], "timeoutMs": 60000}
+      ]
+    }
+  ],
+  "engines": {},
+  "desktopProfiles": [
+    {"engine": "zcode", "projectId": "sample-backend", "desktopProject": "sample-server", "appVersion": "tested-version"},
+    {"engine": "antigravity", "projectId": "sample-frontend", "desktopProject": "sample-web", "appVersion": "tested-version"}
+  ],
+  "clients": [
+    {
+      "id": "codex-origin",
+      "role": "controller",
+      "engine": "codex",
+      "sessionId": "actual-originating-codex-session",
+      "projectIds": ["sample-backend", "sample-frontend"]
+    }
+  ]
+}
+```
+
+每个 desktopProfile 对应一个已登记仓库和一个指定桌面项目。项目名称相同仍须
+核对真实路径及本地现有检出，不能自行切换到远程环境或新工作树。appVersion
+记录已核对版本，本身不证明已验收。仅使用桌面辅助通道时可保留 engines 为空。
+
+### 前后端协作计划
+
+将以下内容保存为本地 `plan.json`。它只演示协议，任务内容、路径、验证项及
+scopeReference 应来自本次用户要求，不从示例推导权限。任务单按仓库拆分。
+
+```json
+{
+  "groupId": "sample-login",
+  "tasks": [
+    {
+      "slot": "backend",
+      "engine": "zcode",
+      "projectId": "sample-backend",
+      "taskSpec": {
+        "taskSpecVersion": "1",
+        "objective": "按共享契约实现登录接口及错误处理",
+        "acceptanceCriteria": ["无效输入返回约定错误，回归用例通过"],
+        "constraints": ["保留原有改动", "不提交、不推送、不部署"],
+        "writeScope": ["src/login/**", "tests/login/**"],
+        "contextRefs": [],
+        "verificationIds": ["backend-unit"],
+        "scopeReference": "actual-current-user-request"
+      }
+    },
+    {
+      "slot": "frontend",
+      "engine": "antigravity",
+      "projectId": "sample-frontend",
+      "dependsOn": [],
+      "taskSpec": {
+        "taskSpecVersion": "1",
+        "objective": "按同一契约实现登录界面及错误提示",
+        "acceptanceCriteria": ["约定错误可见，重复提交被正确处理"],
+        "constraints": ["后端只读", "不提交、不推送、不部署"],
+        "writeScope": ["src/login/**", "tests/login/**"],
+        "contextRefs": [],
+        "verificationIds": ["frontend-unit"],
+        "scopeReference": "actual-current-user-request"
+      }
+    }
+  ]
+}
+```
+
+这两张单按共享契约独立开发。需要等待后端验收再启动的任务可设置
+`dependsOn: ["backend"]`，依赖只有在 accepted 后才允许领取。创建组时即为
+每仓保留独占，直到 accepted 或 cancelled，排队中的依赖也保留其仓库占用。
+同仓任务不得用不同组绕过占用。发起者自身修改及用户编辑仍须遵守写入协调。
+
+### CLI 和状态
+
+所有 desktop 请求都使用 `--spec-file PATH`，也支持 `--spec-file -` 从 stdin
+读取 JSON。create 需在计划正文中加稳定 requestId，每个新写操作使用新的 ID，
+同一操作超时后保留原 ID 对账。同 ID 不同内容被拒绝。以下命令均在已有可信
+宿主环境运行，不在命令中设置或覆盖 CODEX_THREAD_ID。
+
+```sh
+agent-bridge --config /absolute/private/bridge.json --caller-ref codex-origin desktop preflight --spec-file plan.json --json
+agent-bridge --config /absolute/private/bridge.json --caller-ref codex-origin desktop create --spec-file create.json --json
+agent-bridge --config /absolute/private/bridge.json --caller-ref codex-origin desktop get --spec-file group.json --json
+agent-bridge --config /absolute/private/bridge.json --caller-ref codex-origin desktop watch --spec-file watch.json --json
+```
+
+`group.json` 为 `{"groupId":"sample-login"}`。`watch.json` 可增加数字 cursor
+和 waitMs，waitMs 上限 45000。保存返回的 cursor，以事件增量更新进度。
+get/watch 是只读操作，不激活桌面、不发送聊天、不启动任务。使用插件薄客户端
+create 时，还需要真实用户 delegation intent，且每张单的 scopeReference 与之
+一致。这项意图检查不替代 Bridge 的配置和会话检查。
+
+正常阶段为 pending → claimed → sent 或 queued → confirmed 后 ready →
+claimed → sent 或 queued → running → stopped → verifying → review → accepted。
+首个 claimed 用于只读检查，第二个
+claimed 用于正式派单。claimed 不等于已送达，running 不等于验证通过。
+绑定不符时拒绝，不自动选择其他项目、应用或会话。
+
+| 操作 | 除 groupId 外的主要字段及行为 |
+|---|---|
+| preflight | tasks，检查计划与配置，不派单 |
+| create | requestId、tasks，持久化组与初始仓库基线 |
+| claim | requestId、slot、focus（clear/busy），可选 resume，返回一次具体界面动作 |
+| report | requestId、slot、actionId、marker、sessionId、status，可选 note |
+| feedback | requestId、slot、issueId、message，原轮停止后才领取纠偏动作 |
+| cancel | requestId、slot，只请求停止目标轮次 |
+| verify | requestId、slot，异步运行已登记验证，重型任务统一排队 |
+| review | requestId、slot、deliveryId、verdict（accept/rework）、note |
+
+claim 返回 task.action，其中包含 actionId、唯一 marker、kind 和 prompt。
+kind 包括 check、work、feedback、stop。使用返回的原文执行限定动作并回读消息，
+不要用侧栏最近任务或标题猜测会话。确认阶段报告 confirmed 时须提交 repoRoot、
+head，以及 stopped、queueEmpty、toolsIdle 都为 true。报告 stopped 也需这三个
+布尔值为 true，取消已完成时另可附 cancelled true。会话定位和 marker 必须
+来自实际观察。sent、queued、running、blocked、unknown、yielded 分别记录
+送达、排队、执行、阻塞、未知和已确认未发送。
+
+### 流畅度、纠偏和验收
+
+Codex 先定位专用会话、项目和输入框，确认可以操作后再领取。慢检查结束后
+才开始计算 90 秒有效期。发送后回读标记，立即按观察结果回报 sent 或 queued，
+让另一应用在本端思考时领取。等待回复期间通过工作区、验证记录和 watch
+了解进度。桌面输入同一时刻只允许一个短操作。目标含草稿、用户正在输入、焦点
+改变、弹窗遮挡或会话不明确时让路，保留草稿及剪贴板。确认未发送可报告
+<code>yielded</code>，之后暂停输入尝试，等用户结束操作并重新核对上下文后才
+以 resume claim 恢复。挂起期间不能通过轮询反复激活窗口。
+
+点击后结果未知时报告 unknown，再查原 marker 和原生消息队列。Bridge 的
+幂等记录不能保证外部点击绝对只发生一次。不要新建 ID 盲目重复发送。队列中
+已有的纠偏也不能在当前轮结束后再发一次。feedback 应附稳定 issueId、实际
+行为、期望结果、证据及回归要求。原授权范围内的跟进和修正沿用既有授权。
+
+取消需核对目标轮次、待发消息、后台工具和关联构建均已停止。应用仍开着或
+聊天显示“完成”都不能证明停止，不结束整个桌面应用。结果不明保留占用。
+verify 返回后通过 get/watch 跟踪异步验证，再用准确 deliveryId 验收，代码、
+共享契约或依赖发生变化时重新判断证据是否仍有效。Codex 的独立重型回归也
+应进入同一受控入口。绕过该入口的命令仅受协作约定约束，不能声称全机强制
+互斥。writeScope 仍为事后检测，无法构成桌面进程的文件系统沙箱。
+
+辅助观察、自述和原生事件分别记录来源。此通道不证明原生桌面控制能力，
+实际桌面验收需绑定应用版本、会话、操作及发行包。本地测试通过、数据库及
+Redis 联调、跨集群行为和发布分别报告。验收记录不授予提交、推送、部署或
+安装权限。当前不提供跨协调者移交，失联或重启后的未知任务须先核实再恢复。
+
+桌面动作过期后不得继续发送，仍保留输入互斥直到原动作完成对账。可以用原
+actionId 和 marker 上报已经观察到的送达或未发送事实，不把过期当成未启动。
+验证期间重启会留下 kind 为 reconcile 的只读对账动作，只能确认原会话的轮次、
+队列和后台工具全部停止后报告 stopped，再重新验证。不要把此动作作为发单。
+纠偏动作报告 stopped 时须附 appliedIssueId，与原 issueId 相同，表明已核对该
+问题的处理结果。blocked 不代表纠偏已处理，未处理的反馈会阻止 verify。
+
+有界 watch 等待还会被动检查正在工作的仓库，产生 workspace-activity 事件。
+工作领取时记录状态摘要，之后每个仓库最多每秒采样一次 Git porcelain 状态和
+前 128 个变化路径的文件大小、修改时间等元数据，不读取源码正文或调用桌面。
+重复观察不会重复发事件，同一文件继续变化时可按元数据发现新活动。事件只说明
+文件活动，任务仍保持原阶段，不产生完成、停止或测试通过结论。目录过大、Git
+超时或读取失败时不猜测状态，继续等待已登记的执行反馈。该采样不阻塞其他
+任务的查询与回报，长等待结束后停止轮询。waitMs 包含首次采样的等待时间。
+
+每组保留最近 256 个事件供增量读取。文件活动只在内存中提示，重启时可丢失。
+任务变更、请求回执、验证与交付仍持久化。cursor 是不透明数字，不能自行加一。
+收到 resync 为 true 时，直接使用本次返回的完整 tasks 与 cursor 并重查工作区。
+只读检查逐文件计算摘要，只有初始基线与交付需要保存文件树。扫描期间其他任务
+可继续回报，同一任务发生取消或更新时会拒绝过时的检查结果。
+
+用户取消时，停止动作不会被上游依赖已经变化而拦截。依赖的当前有效性仍须在
+正式开发、验证和验收前重新检查。
+
+### 发送、验证与恢复边界
+
+1. 每次领取在组内返回 actionId、唯一 marker、原文和 expiresAt。领取后有效期
+   为 90 秒。发送前用插件本地 `desktop guard` 比较本次输入的完整正文、
+   桌面应用、项目和已绑定会话。失焦、中文丢字、重复粘贴或过期时均不发送。
+   guard 依赖宿主观察，只能校验传入事实的一致性，无法控制实际按键。
+2. 确认没有发出消息时报告 yielded。若已是 unknown，只有核实消息不存在，
+   原轮次、队列及工具全部停止后，才可用原编号和 `notSent: true`、
+   `stopped: true`、`queueEmpty: true`、`toolsIdle: true` 对账为 yielded。
+   未能确认时不要重发。重新核对上下文后通过 `resume: true` 再领取。
+   已领取的 stop 明确未点击时，必须附 `notSent: true` 才能 yielded。保留取消
+   请求、原会话和工作区。原任务自行停下时可用原标记提交全停证据。stop 点击
+   结果不明时先报告 unknown，只核对原动作，不能通过 yielded 重新发送。
+3. 共享的只读 `contextRefs` 在任务组创建时按文件内容绑定。首次开发指令
+   下发前重新比对原工作区，后续派发、验证和验收也核对共享资料与前置交付。
+   若出现 STALE_INPUT 或 STALE_DELIVERY，检查用户改动和契约版本，保留现有
+   文件，确认旧执行停止后再按最新授权重新安排任务。
+4. 同一运行目录的原生和桌面登记验证共享一个名额，等待前一进程组结束。macOS
+   可读取内存压力时，警告或严重状态暂缓新的开发派发、纠偏和验证，返回
+   MEMORY_PRESSURE_RETRY。恢复后可重新申请。测量不可用时标为未知，串行规则
+   仍生效。停止状态不明时不再运行新的受控验证，需先核实关联进程。
+5. 通过原调用者的 `artifact list` 与 `artifact read` 核对桌面交付，CLI 从
+   宿主环境附带会话身份。普通任务与桌面任务的控制入口独立。桌面入口仅
+   提供 CLI 与应用服务操作，不通过旧的原生任务 MCP 工具启动桌面任务。
+
+
+### 重启与配置变更
+
+- 登记验证在执行前落盘记录进程组，并等待 Bridge 明确许可。Bridge 意外退出后，
+  后继服务会核实旧组已经退出。出现 `VERIFICATION_STOP_UNKNOWN` 时先保留现场，
+  等待旧进程组终止。若旧任务处于 reconcile，仍须核实桌面队列和工具并报告
+  stopped。因占用未启动的验证可在恢复后重新申请。不得删除占用记录或按旧 PID 杀进程。
+- macOS 上由独立进程监管登记命令和同组后台进程的超时。进程组查询不可用时，
+  若 Bridge 同时异常退出，后台进程可能需人工核实。独立脱离进程组的外部服务、
+  其他 stateRoot 和直接在桌面启动的构建不受此互斥保证。
+- 正常停止 Bridge 后新增无关项目、引擎或未选用的验证命令，保持原控制者配置
+  不变，即可用同一 stateRoot 重启并继续。重启后若配置变化，按原请求号与原参数
+  重试时只可取回服务已记录的任务状态。若仅有 CLI 的本地回执，服务拒绝执行，
+  应先查询任务组再决定是否发起新操作。活跃服务仍校验完整配置。原调用者
+  身份、会话和项目权限受客户端凭据约束，变更后可能拒绝连接。
+- 项目、权限、桌面绑定或已选验证命令发生变化时，仍获授权的原会话会看到
+  `recoveryOnly: true`。可读取状态、请求取消和对账原会话，不能继续派工、
+  纠偏、读取交付文件或验收。取消完成后按最新授权另建任务。

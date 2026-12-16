@@ -9,6 +9,7 @@ import { git, gitRoot } from './git.js';
 import { directory, identity, inside, location, stateDirectory } from './paths.js';
 import {
   captureSnapshot,
+  fingerprintSnapshot,
   changesBetween,
   hashBytes,
   readBaseline,
@@ -202,12 +203,36 @@ async function artifact(
   };
 }
 
-export async function captureDelivery(
+export type DeliveryTask = Pick<
+  TaskRecord,
+  | 'taskId'
+  | 'projectId'
+  | 'workspaceRoot'
+  | 'workingDirectory'
+  | 'repoRoot'
+  | 'baselineSnapshotId'
+  | 'spec'
+>;
+
+/** Recheck immutable task binding and current input before desktop acceptance. */
+export async function inspectDesktopInputs(
   stateRoot: string,
-  task: TaskRecord,
-  runId: string,
-  logs: { stdout: string; stderr: string; result: unknown; signal?: AbortSignal }
-): Promise<Delivery> {
+  task: DeliveryTask
+): Promise<{
+  snapshotId: string;
+  outOfScope: string[];
+  changed: string[];
+}> {
+  const { baseline, current } = await inspectInputs(stateRoot, task);
+  const changes = changesBetween(baseline, current);
+  return {
+    snapshotId: current.snapshotId,
+    outOfScope: await violations(baseline, current, changes, task.spec),
+    changed: changes.map((change) => change.path)
+  };
+}
+
+async function inspectInputs(stateRoot: string, task: DeliveryTask) {
   const taskRoot = await stateDirectory(stateRoot, 'tasks', identity(task.taskId));
   const baseline = await readBaseline(taskRoot, task.baselineSnapshotId);
   if (
@@ -224,12 +249,60 @@ export async function captureDelivery(
   const cwd = await directory(task.workingDirectory);
   if (!inside(task.workspaceRoot, cwd))
     throw new BridgeError('WORKSPACE_ESCAPE', 'Verification directory escaped the bound workspace');
+  const current = await fingerprintSnapshot(
+    task.workspaceRoot,
+    cwd,
+    task.repoRoot,
+    {
+      id: baseline.projectId,
+      permissionProfile: baseline.permissionProfile,
+      verifications: baseline.verifications
+    },
+    task.spec
+  );
+  return { baseline, current };
+}
+
+export async function captureDelivery(
+  stateRoot: string,
+  task: DeliveryTask,
+  runId: string,
+  logs: { stdout: string; stderr: string; result: unknown; signal?: AbortSignal }
+): Promise<Delivery> {
+  const taskRoot = await stateDirectory(stateRoot, 'tasks', identity(task.taskId));
+  const { baseline, current: beforeVerification } = await inspectInputs(stateRoot, task);
+  const cwd = task.workingDirectory;
+  const initialOutOfScope = await violations(
+    baseline,
+    beforeVerification,
+    changesBetween(baseline, beforeVerification),
+    task.spec
+  );
   const selected = selectedVerifications(baseline.verifications, task.spec.verificationIds);
   const verifications = [];
-  for (const config of selected)
+  for (const config of initialOutOfScope.length ? [] : selected) {
     verifications.push(
-      await runVerification(config, cwd, task.spec.limits?.maxLogBytes ?? 1024 * 1024, logs.signal)
+      await runVerification(
+        config,
+        cwd,
+        task.spec.limits?.maxLogBytes ?? 1024 * 1024,
+        logs.signal,
+        async () => {
+          const { current } = await inspectInputs(stateRoot, task);
+          if (current.snapshotId !== beforeVerification.snapshotId)
+            return 'INPUT_CHANGED: source or Git state changed while waiting for verification';
+          return undefined;
+        },
+        stateRoot
+      )
     );
+    if (verifications.at(-1)?.stopUnconfirmed)
+      throw new BridgeError(
+        'VERIFICATION_STOP_UNKNOWN',
+        'Verifier termination is unconfirmed',
+        'unknown'
+      );
+  }
   const after = await captureSnapshot(
     taskRoot,
     task.workspaceRoot,
@@ -242,6 +315,21 @@ export async function captureDelivery(
     },
     task.spec
   );
+  if (
+    selected.length &&
+    !initialOutOfScope.length &&
+    (changesBetween(beforeVerification, after).length ||
+      canonical(beforeVerification.git) !== canonical(after.git))
+  )
+    verifications.push({
+      id: 'bridge-input-stability',
+      command: 'bridge-input-check',
+      args: [],
+      exitCode: 1,
+      stdout: '',
+      stderr: 'INPUT_CHANGED: source or Git state changed during verification',
+      durationMs: 0
+    });
   const changes = changesBetween(baseline, after);
   const outOfScope = await violations(baseline, after, changes, task.spec);
   const deliveryId = randomUUID();
@@ -250,6 +338,7 @@ export async function captureDelivery(
     scopeEnforcement: 'detect_only',
     outOfScope,
     changes,
+    verificationInputSnapshotId: beforeVerification.snapshotId,
     before: { snapshotId: baseline.snapshotId, entries: baseline.entries, git: baseline.git },
     after: { snapshotId: after.snapshotId, entries: after.entries, git: after.git }
   };
