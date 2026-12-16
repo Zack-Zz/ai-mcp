@@ -5,16 +5,31 @@
 会话。服务保存任务、精确 session ID、运行日志、工作区基线和交付产物。
 ai-code 的 `ai-agent-delegation` 插件负责明确派发、交接与结果验收。
 
-版本：0.1.0 候选。Node >=22.16；本轮实际验证 macOS。普通开发仍沿用当前
+版本：1.0.0。Node >=22.16；本轮实际验证 macOS。普通开发仍沿用当前
 会话/原生子代理。仅在用户明确交给其他工具或另一个独立会话时派发。
-[设计](../../docs/modules/agent-bridge.md)与[实现证据](../../docs/reviews/2026-10-08-agent-bridge-implementation.md)
+[设计](https://github.com/Zack-Zz/ai-mcp/blob/agent-bridge/v1.0.0/docs/modules/agent-bridge.md)与[实现证据](https://github.com/Zack-Zz/ai-mcp/blob/agent-bridge/v1.0.0/docs/reviews/2026-10-08-agent-bridge-implementation.md)
 分别记录契约和验证边界。
 
 ## 构建与受控配置
 
+从 [Agent Bridge 1.0.0 的 GitHub Release](https://github.com/Zack-Zz/ai-mcp/releases/tag/agent-bridge/v1.0.0)
+下载 `ai-mcp-agent-bridge-1.0.0.tgz` 和 `SHA256SUMS`，在下载目录执行以下操作。
+macOS 上先核对摘要，通过后再安装。
+
+```sh
+shasum -a 256 -c SHA256SUMS && npm install --global ./ai-mcp-agent-bridge-1.0.0.tgz
+agent-bridge --help
+```
+
+如需从源码构建，可使用下面的仓库命令。
+
 在仓库根目录执行 `pnpm --filter @ai-mcp/agent-bridge build`。构建后可通过
 `node packages/agent-bridge/dist/cli.js --help` 使用；不需要安装系统服务。
-发布/安装本包与修改用户全局配置需要单独的用户指令。
+构建会清空本包的 dist 目录并生成当前代码，打包前也会执行同一构建。
+GitHub Release 安装包只包含 dist、README、package.json 和 MIT 许可证。
+当前仅在 GitHub 分发。包内 private 设置用于防止发布到 npm，不影响从 tgz 安装。
+安装发布版后，使用 agent-bridge --help 检查 CLI。发布/安装本包与修改用户全局
+配置需要单独的用户指令。
 
 配置文件须属于当前用户、权限 0600、非符号链接。stateRoot 使用代码仓库
 之外的私有目录（0700），保存任务后保持该目录以便续接。项目和引擎由这份
@@ -218,9 +233,9 @@ v2 factory，目前验证协议 `2026-07-28`，legacy 明确拒绝。既有 v1 G
 桌面可见/桌面会话控制、Windows、三宿主插件完整闭环和正式发布均未据此
 验收完成。当前状态见实现证据；真实宿主测试不能由 fixture 或包构建推导。
 
-[最新跨工具记录](../../docs/reviews/2026-10-09-native-cross-agent-and-stdin.md)
+[最新跨工具记录](https://github.com/Zack-Zz/ai-mcp/blob/agent-bridge/v1.0.0/docs/reviews/2026-10-09-native-cross-agent-and-stdin.md)
 保存真实 Codex→Claude（glm-5.3）新候选闭环、stdin 输入及具体终态边界。
-[开发收口记录](../../docs/reviews/2026-10-09-agent-bridge-development-delivery.md)
+[开发收口记录](https://github.com/Zack-Zz/ai-mcp/blob/agent-bridge/v1.0.0/docs/reviews/2026-10-09-agent-bridge-development-delivery.md)
 记录本轮源码 review、最终工程验证和外部宿主限制。
 
 ## Codex 协调 ZCode 和 Antigravity 桌面

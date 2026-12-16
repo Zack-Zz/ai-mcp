@@ -1,0 +1,94 @@
+name: Agent Bridge release
+on:
+  push:
+    tags: ['agent-bridge/v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bridge-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Verify the version and frozen source
+        run: |
+          set -eu
+          git merge-base --is-ancestor HEAD origin/main
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          version="$(node -p "require('./packages/agent-bridge/package.json').version")"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$GITHUB_REF_NAME" = "agent-bridge/v$version"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @ai-mcp/agent-bridge typecheck
+      - run: pnpm --filter @ai-mcp/agent-bridge lint
+      - run: pnpm exec vitest run packages/agent-bridge/test --maxWorkers=2 --minWorkers=1
+      - run: pnpm --filter @ai-mcp/agent-bridge build
+      - name: Pack and test an isolated installation
+        working-directory: packages/agent-bridge
+        run: |
+          set -eu
+          mkdir "$RUNNER_TEMP/bridge" "$RUNNER_TEMP/consumer"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/bridge"
+          cd "$RUNNER_TEMP/bridge"
+          shasum -a 256 ai-mcp-agent-bridge-*.tgz > SHA256SUMS
+          cd "$RUNNER_TEMP/consumer"
+          npm install --ignore-scripts --no-audit --no-fund --prefix . "$RUNNER_TEMP"/bridge/ai-mcp-agent-bridge-*.tgz
+          node_modules/.bin/agent-bridge --help | grep -q desktop
+          node --input-type=module -e "import { BridgeClient, parseConfig } from '@ai-mcp/agent-bridge'; if (!BridgeClient || !parseConfig) process.exit(1)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bridge-${{ github.run_id }}
+          path: ${{ runner.temp }}/bridge/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bridge-${{ github.run_id }}
+      - name: Publish the verified tarball and check downloaded bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          tag="$GITHUB_REF_NAME"
+          test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
+          sha256sum --check SHA256SUMS
+          file="ai-mcp-agent-bridge-${tag#agent-bridge/v}.tgz"
+          test -f "$file"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --verify-tag --draft --title "Agent Bridge ${tag#agent-bridge/v}" \
+              --notes "Local task coordination for Claude Code, Codex and ZCode, with Codex-assisted desktop coordination for ZCode and Antigravity. Requires Node.js 22.16 or later. Download the tarball and verify SHA256SUMS before installing. [Setup guide](https://github.com/$GH_REPO/blob/$GITHUB_SHA/packages/agent-bridge/README.md).
+
+          Agent Bridge 提供本地任务管理和桌面协调。请先核对 SHA256SUMS，再安装附件中的 tgz。需 Node.js 22.16 以上版本。[配置指南](https://github.com/$GH_REPO/blob/$GITHUB_SHA/packages/agent-bridge/README.md)。" \
+              "$file" SHA256SUMS
+          fi
+          gh release download "$tag" --dir verify
+          cmp "$file" "verify/$file"
+          cmp SHA256SUMS verify/SHA256SUMS
+          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true ]; then
+            gh release edit "$tag" --draft=false
+          fi
+          gh release download "$tag" --dir public
+          cmp "$file" "public/$file"
+          cmp SHA256SUMS public/SHA256SUMS

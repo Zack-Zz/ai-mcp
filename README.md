@@ -10,7 +10,7 @@ TypeScript monorepo for an MCP Server and MCP Client (SDK + CLI), including `std
 - `@ai-mcp/mcp-server`: MCP server implementation and transport adapters
 - `@ai-mcp/mcp-client`: MCP client SDK and CLI
 - `@ai-mcp/gateway`: MCP gateway (SDK-based upstream + downstream connectors)
-- [`@ai-mcp/agent-bridge`](./packages/agent-bridge/README.md): explicit persistent native-agent tasks through one CLI, MCP and control API; candidate `0.1.0`
+- [`@ai-mcp/agent-bridge`](./packages/agent-bridge/README.md): explicit persistent native-agent tasks through one CLI, MCP and control API; version `1.0.0`
 
 Agent Bridge is an independent capability module. Ordinary development and native
 subagents keep their existing behavior; cross-tool or independent-session dispatch
