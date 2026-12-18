@@ -1,0 +1,40 @@
+{
+  "groupId": "team",
+  "quietMode": true,
+  "completionPolicy": "all-complete",
+  "wakeTransport": "codex-queue",
+  "tasks": [
+    {
+      "slot": "Z",
+      "engine": "zcode",
+      "projectId": "backend",
+      "taskSpec": {
+        "taskSpecVersion": "1",
+        "objective": "Replace with one complete bounded backend outcome; plan all internal steps independently.",
+        "writeScope": ["src/**", "outcome.test.cjs"],
+        "constraints": ["No installs, Git writes or work outside the registered project."],
+        "acceptanceCriteria": [
+          "Complete the specified behavior and self-tests, then report the bound marker."
+        ],
+        "verificationIds": ["tests"],
+        "scopeReference": "current-user:replace-with-authorized-task-reference"
+      }
+    },
+    {
+      "slot": "A",
+      "engine": "antigravity",
+      "projectId": "frontend",
+      "taskSpec": {
+        "taskSpecVersion": "1",
+        "objective": "Replace with one complete bounded frontend outcome; plan all internal steps independently.",
+        "writeScope": ["src/**", "outcome.test.cjs"],
+        "constraints": ["No installs, Git writes or work outside the registered project."],
+        "acceptanceCriteria": [
+          "Complete the specified behavior and self-tests, then report the bound marker."
+        ],
+        "verificationIds": ["tests"],
+        "scopeReference": "current-user:replace-with-authorized-task-reference"
+      }
+    }
+  ]
+}

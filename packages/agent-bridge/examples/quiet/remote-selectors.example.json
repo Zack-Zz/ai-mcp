@@ -1,0 +1,12 @@
+{
+  "enabled": false,
+  "origin": "https://zcode.z.ai",
+  "selectors": {
+    "device": "REPLACE_WITH_REVIEWED_DEVICE_ID_SELECTOR",
+    "project": "REPLACE_WITH_REVIEWED_PROJECT_ID_SELECTOR",
+    "session": "REPLACE_WITH_REVIEWED_SESSION_ID_SELECTOR",
+    "input": "REPLACE_WITH_REVIEWED_INPUT_SELECTOR",
+    "send": "REPLACE_WITH_REVIEWED_SEND_SELECTOR",
+    "submittedPrompt": "REPLACE_WITH_REVIEWED_LAST_SENT_PROMPT_SELECTOR"
+  }
+}

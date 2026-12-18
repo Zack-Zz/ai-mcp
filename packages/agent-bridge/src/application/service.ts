@@ -220,11 +220,17 @@ export class BridgeApplication {
       throw new BridgeError('POLICY_DENIED', 'Workers cannot originate Bridge mutations');
   }
 
-  public async dispatch(callerRef: string, operation: string, input: unknown): Promise<unknown> {
+  public async dispatch(
+    callerRef: string,
+    operation: string,
+    input: unknown,
+    signal?: AbortSignal
+  ): Promise<unknown> {
     if (this.closing) throw new BridgeError('SERVICE_UNAVAILABLE', 'Runtime is closing');
     if (this.failure) throw this.failure;
     const caller = this.caller(callerRef);
-    if (operation.startsWith('desktop.')) return this.desktop.dispatch(caller, operation, input);
+    if (operation.startsWith('desktop.') || operation.startsWith('worker.'))
+      return this.desktop.dispatch(caller, operation, input, signal);
     if (operation === 'engine.list') {
       parse(z.strictObject({}), input);
       const engines = await Promise.all(

@@ -96,6 +96,13 @@ export const configSchema = z
   .strictObject({
     schemaVersion: z.literal(1),
     stateRoot: z.string().min(1).refine(isAbsolute),
+    codexQueue: z
+      .strictObject({
+        executable: commandSchema.refine(isAbsolute),
+        home: z.string().min(1).refine(isAbsolute)
+      })
+      .optional(),
+    desktopInbox: z.string().min(1).refine(isAbsolute).optional(),
     projects: z.array(projectSchema).min(1),
     engines: z.partialRecord(engineSchema, engineConfigSchema),
     desktopProfiles: z
@@ -104,7 +111,10 @@ export const configSchema = z
           engine: z.enum(['zcode', 'antigravity']),
           projectId: identity,
           desktopProject: z.string().trim().min(1).max(256),
-          appVersion: identity
+          appVersion: identity,
+          transport: z.enum(['zcode-mcp', 'antigravity-sidecar', 'zcode-remote']).optional(),
+          workerRef: identity.optional(),
+          simulated: z.boolean().optional()
         })
       )
       .max(128)
@@ -123,7 +133,36 @@ export const configSchema = z
         ctx.addIssue({ code: 'custom', message: `Duplicate ${name} identity`, path: [name] });
     }
     const profiles = new Set<string>();
+    const workers = new Set<string>();
+    const sessions = new Set<string>();
     for (const profile of value.desktopProfiles ?? []) {
+      if (profile.transport || profile.workerRef || profile.simulated) {
+        const worker = value.clients.find((c) => c.id === profile.workerRef);
+        if (
+          !worker ||
+          worker.role !== 'worker' ||
+          !worker.sessionId ||
+          !identity.safeParse(worker.sessionId).success ||
+          worker.projectIds?.length !== 1 ||
+          worker.projectIds[0] !== profile.projectId ||
+          !profile.transport ||
+          !profile.transport.startsWith(profile.engine + '-') ||
+          !value.desktopInbox ||
+          workers.has(worker.id) ||
+          sessions.has(worker.sessionId) ||
+          (worker.engine && worker.engine !== profile.engine)
+        ) {
+          ctx.addIssue({
+            code: 'custom',
+            message:
+              'Quiet profiles require a unique worker bound to one project, one session, a matching engine and an inbox',
+            path: ['desktopProfiles']
+          });
+        } else {
+          workers.add(worker.id);
+          sessions.add(worker.sessionId);
+        }
+      }
       const key = profile.engine + ':' + profile.projectId;
       if (profiles.has(key) || !value.projects.some((p) => p.id === profile.projectId))
         ctx.addIssue({

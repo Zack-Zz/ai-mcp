@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "stateRoot": "/absolute/private/bridge-state",
+  "desktopInbox": "/absolute/private/hook-inbox",
+  "codexQueue": {
+    "executable": "/absolute/bin/codex",
+    "home": "/absolute/private/original-codex-home"
+  },
+  "engines": {},
+  "defaultCallerRef": "codex-origin",
+  "projects": [
+    {
+      "id": "backend",
+      "repoRoot": "/absolute/projects/backend",
+      "verifications": [
+        {
+          "id": "tests",
+          "command": "/absolute/bin/node",
+          "args": ["--test", "outcome.test.cjs"]
+        }
+      ]
+    },
+    {
+      "id": "frontend",
+      "repoRoot": "/absolute/projects/frontend",
+      "verifications": [
+        {
+          "id": "tests",
+          "command": "/absolute/bin/node",
+          "args": ["--test", "outcome.test.cjs"]
+        }
+      ]
+    }
+  ],
+  "clients": [
+    {
+      "id": "codex-origin",
+      "role": "controller",
+      "engine": "codex",
+      "sessionId": "00000000-0000-4000-8000-000000000001"
+    },
+    {
+      "id": "worker-z",
+      "role": "worker",
+      "engine": "zcode",
+      "sessionId": "exact-zcode-session",
+      "projectIds": ["backend"]
+    },
+    {
+      "id": "worker-a",
+      "role": "worker",
+      "sessionId": "exact-antigravity-conversation",
+      "projectIds": ["frontend"]
+    }
+  ],
+  "desktopProfiles": [
+    {
+      "engine": "zcode",
+      "projectId": "backend",
+      "desktopProject": "backend",
+      "appVersion": "replace-with-tested-version",
+      "workerRef": "worker-z",
+      "transport": "zcode-mcp",
+      "simulated": false
+    },
+    {
+      "engine": "antigravity",
+      "projectId": "frontend",
+      "desktopProject": "frontend",
+      "appVersion": "replace-with-tested-version",
+      "workerRef": "worker-a",
+      "transport": "antigravity-sidecar",
+      "simulated": false
+    }
+  ]
+}

@@ -1,3 +1,5 @@
+import { recoveringClient } from './reconnect.js';
+import { runWorker } from './worker.js';
 import { randomUUID } from 'node:crypto';
 import { desktopVerbs } from '../contracts/desktop.js';
 import { open } from 'node:fs/promises';
@@ -18,6 +20,8 @@ import { endpoint, privateDirectory, readPrivate, writeExclusive } from '../clie
 import { errorReply } from '../client/protocol.js';
 import { digest } from '../runtime/journal.js';
 import { serveRuntime } from '../runtime/ipc.js';
+import { receiveHook } from '../application/desktop-hooks.js';
+import { monitorDesktop, reconnectingObserver } from './desktop-monitor.js';
 
 export type CliCommand = {
   operation: string;
@@ -30,6 +34,12 @@ export type CliCommand = {
 };
 const commandOptions: Record<string, string[]> = {
   ...Object.fromEntries(desktopVerbs.map((verb) => [`desktop.${verb}`, ['spec-file']])),
+  'desktop.hook': ['engine', 'inbox'],
+  'desktop.dashboard': ['group', 'port'],
+  'desktop.listen': ['group', 'timeout-ms'],
+  'desktop.wake': ['group', 'socket', 'transport', 'timeout-ms', 'follow'],
+  'worker.mcp': ['group', 'slot'],
+  'worker.sidecar': ['group', 'slot'],
   'engine.list': [],
   preflight: ['engine', 'project', 'spec-file', 'workspace-policy', 'independent-session'],
   'task.start': [
@@ -52,7 +62,7 @@ const commandOptions: Record<string, string[]> = {
   'mcp.stdio': [],
   'mcp.http': ['port', 'credential-file']
 };
-const flags = new Set(['json', 'help', 'independent-session']);
+const flags = new Set(['json', 'help', 'independent-session', 'follow']);
 const globals = ['config', 'caller-ref', 'json', 'help'];
 type InputStream = AsyncIterable<string | Uint8Array>;
 export function parseCommand(argv: string[]): CliCommand {
@@ -117,6 +127,12 @@ const examples: Record<string, string> = {
     desktopVerbs.map((verb) => [`desktop.${verb}`, `desktop ${verb} --spec-file - --json`])
   ),
   'engine.list': 'engine list --json',
+  'desktop.hook': 'desktop hook --engine zcode --inbox /absolute/private/inbox',
+  'desktop.dashboard': 'desktop dashboard --group demo --json',
+  'desktop.listen': 'desktop listen --group demo --json',
+  'worker.mcp': 'worker mcp --group demo --slot Z --caller-ref worker-z',
+  'worker.sidecar': 'worker sidecar --group demo --slot A --caller-ref worker-a',
+  'desktop.wake': 'desktop wake --group demo --socket /private/path/codex.sock --json',
   preflight: 'preflight --engine codex --project sample --json',
   'task.start':
     'task start --engine codex --project sample --spec-file ./task.json --request-id req-1 --json',
@@ -204,9 +220,46 @@ async function argumentsFor(
   stdin: InputStream
 ): Promise<Record<string, unknown>> {
   const operation = command.operation;
+  if (operation === 'worker.mcp' || operation === 'worker.sidecar') {
+    if (command.positionals.length || command.json || !command.callerRef)
+      throw new BridgeError(
+        'INVALID_ARGUMENT',
+        'Use a worker caller and fixed group and slot. Worker stdout is reserved.'
+      );
+    return { groupId: value(command, 'group', true), slot: value(command, 'slot', true) };
+  }
   if (operation.startsWith('desktop.')) {
     if (command.positionals.length)
       throw new BridgeError('INVALID_ARGUMENT', 'Desktop operations accept JSON input only');
+    if (['desktop.dashboard', 'desktop.wake', 'desktop.listen'].includes(operation)) {
+      const groupId = value(command, 'group', true)!;
+      const coordinatorSessionId = process.env.CODEX_THREAD_ID;
+      if (!coordinatorSessionId || !/^[A-Za-z0-9_.:-]{1,128}$/.test(groupId))
+        throw new BridgeError('AUTH_REQUIRED', 'A host session and valid group are required');
+      const transport = value(command, 'transport') ?? 'app-server';
+      if (
+        !['app-server', 'codex-queue'].includes(transport) ||
+        (transport === 'codex-queue' && value(command, 'socket'))
+      )
+        throw new BridgeError('INVALID_ARGUMENT', 'Choose one wake transport only');
+      return {
+        groupId,
+        coordinatorSessionId,
+        ...(operation === 'desktop.dashboard'
+          ? { port: number(command, 'port', 65535) }
+          : {
+              ...(operation === 'desktop.wake'
+                ? transport === 'codex-queue'
+                  ? { transport }
+                  : { socket: value(command, 'socket', true) }
+                : {}),
+              timeoutMs:
+                number(command, 'timeout-ms', 3600000) ??
+                (command.values.follow || operation === 'desktop.listen' ? undefined : 300000),
+              follow: command.values.follow === true
+            })
+      };
+    }
     let body: unknown;
     try {
       body = JSON.parse(await readInput(value(command, 'spec-file', true)!, stdin));
@@ -226,7 +279,9 @@ async function argumentsFor(
       throw new BridgeError('AUTH_REQUIRED', 'A current Codex host session is required');
     const desktopArgs = body as Record<string, unknown>;
     if (
-      !['desktop.preflight', 'desktop.get', 'desktop.watch'].includes(operation) &&
+      !['desktop.preflight', 'desktop.get', 'desktop.watch', 'desktop.wait-decision'].includes(
+        operation
+      ) &&
       (typeof desktopArgs.requestId !== 'string' ||
         !/^[A-Za-z0-9_.:-]{1,128}$/.test(desktopArgs.requestId))
     )
@@ -383,6 +438,22 @@ export async function runCli(argv: string[], options: CliOptions = {}): Promise<
       stdout(helpText(operation));
       return 0;
     }
+    if (operation === 'desktop.hook') {
+      if (command.positionals.length || command.configPath || command.callerRef || json)
+        throw new BridgeError('INVALID_ARGUMENT', 'Hook accepts engine, inbox and stdin only');
+      const engine = value(command, 'engine', true)!;
+      const payload = JSON.parse(await readInput('-', options.stdin ?? process.stdin)) as Record<
+        string,
+        unknown
+      >;
+      await receiveHook(engine, value(command, 'inbox', true)!, payload);
+      stdout(
+        engine === 'antigravity' && payload.hookEventName === 'Stop'
+          ? '{"decision":"stop"}\n'
+          : '{}\n'
+      );
+      return 0;
+    }
     const args = await argumentsFor(command, options.stdin ?? process.stdin);
     if (operation.startsWith('desktop.') && typeof args.requestId === 'string') id = args.requestId;
     const configured = command.configPath ?? process.env.AGENT_BRIDGE_CONFIG;
@@ -450,6 +521,50 @@ export async function runCli(argv: string[], options: CliOptions = {}): Promise<
         ? {}
         : { bootstrap: () => (options.bootstrap ?? bootstrapRuntime)(configPath) })
     });
+    if (operation === 'worker.mcp' || operation === 'worker.sidecar') {
+      const lifecycle = new AbortController();
+      const stopWorker = () => lifecycle.abort();
+      process.once('SIGINT', stopWorker);
+      process.once('SIGTERM', stopWorker);
+      await runWorker(
+        operation === 'worker.mcp' ? 'mcp' : 'sidecar',
+        config,
+        callerRef,
+        String(args.groupId),
+        String(args.slot),
+        recoveringClient(
+          client,
+          () =>
+            connect(config, {
+              callerRef,
+              bootstrap: () => (options.bootstrap ?? bootstrapRuntime)(configPath)
+            }),
+          'worker',
+          { signal: lifecycle.signal }
+        ),
+        lifecycle.signal
+      );
+      return 0;
+    }
+    if (['desktop.dashboard', 'desktop.wake', 'desktop.listen'].includes(operation)) {
+      const controller = new AbortController();
+      const stopRecovery = () => controller.abort();
+      process.once('SIGINT', stopRecovery);
+      process.once('SIGTERM', stopRecovery);
+      const observer = reconnectingObserver(client, () => connect(config, { callerRef }), {
+        signal: controller.signal,
+        ...(typeof args.timeoutMs === 'number' ? { deadline: Date.now() + args.timeoutMs } : {})
+      });
+      try {
+        await monitorDesktop(operation, args, config, observer, (data) =>
+          stdout(JSON.stringify({ apiVersion: 'agent-bridge/v1', operation, data }) + '\n')
+        );
+      } finally {
+        process.off('SIGINT', stopRecovery);
+        process.off('SIGTERM', stopRecovery);
+      }
+      return 0;
+    }
     if (operation === 'mcp.stdio') {
       const { serveBridgeStdio } = await import('./mcp.js');
       const handle = serveBridgeStdio(client, { onerror: () => stderr('MCP protocol error\n') });

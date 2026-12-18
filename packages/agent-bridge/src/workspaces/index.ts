@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lstat, realpath, readFile } from 'node:fs/promises';
 import { isAbsolute, join, matchesGlob, relative, resolve } from 'node:path';
 import type { ProjectConfig, TaskSpec } from '../contracts/validation.js';
-import type { Artifact, Delivery, TaskRecord } from '../contracts/types.js';
+import type { Artifact, Delivery, TaskRecord, VerificationRecord } from '../contracts/types.js';
 import { BridgeError } from '../contracts/errors.js';
 import { atomicWrite, canonical } from '../runtime/journal.js';
 import { git, gitRoot } from './git.js';
@@ -267,7 +267,13 @@ export async function captureDelivery(
   stateRoot: string,
   task: DeliveryTask,
   runId: string,
-  logs: { stdout: string; stderr: string; result: unknown; signal?: AbortSignal }
+  logs: {
+    stdout: string;
+    stderr: string;
+    result: unknown;
+    signal?: AbortSignal;
+    resume?: { snapshotId: string; artifact: Artifact };
+  }
 ): Promise<Delivery> {
   const taskRoot = await stateDirectory(stateRoot, 'tasks', identity(task.taskId));
   const { baseline, current: beforeVerification } = await inspectInputs(stateRoot, task);
@@ -279,8 +285,28 @@ export async function captureDelivery(
     task.spec
   );
   const selected = selectedVerifications(baseline.verifications, task.spec.verificationIds);
-  const verifications = [];
+  const verifications: VerificationRecord[] = [];
+  const completed = new Map<string, VerificationRecord>();
+  if (logs.resume) {
+    const { artifact, snapshotId } = logs.resume;
+    if (
+      snapshotId !== beforeVerification.snapshotId ||
+      artifact.kind !== 'verification' ||
+      !(await lstat(artifact.path)).isFile()
+    )
+      throw new BridgeError('STALE_INPUT', 'Paused verification inputs changed');
+    const bytes = await readFile(artifact.path);
+    if (bytes.length !== artifact.size || hashBytes(bytes) !== artifact.sha256)
+      throw new BridgeError('ARTIFACT_CORRUPT', 'Paused verification record changed');
+    const prior: VerificationRecord[] = JSON.parse(bytes.toString('utf8'));
+    for (const check of prior) if (check.exitCode === 0) completed.set(check.id, check);
+  }
   for (const config of initialOutOfScope.length ? [] : selected) {
+    const verified = completed.get(config.id);
+    if (verified) {
+      verifications.push(verified);
+      continue;
+    }
     verifications.push(
       await runVerification(
         config,
@@ -296,7 +322,10 @@ export async function captureDelivery(
         stateRoot
       )
     );
-    if (verifications.at(-1)?.stopUnconfirmed)
+    const latest = verifications.at(-1)!;
+    // Do not start any remaining checks until the desktop recovery sampler clears this hold.
+    if (latest.exitCode === null && latest.stderr.startsWith('MEMORY_PRESSURE_RETRY:')) break;
+    if (latest.stopUnconfirmed)
       throw new BridgeError(
         'VERIFICATION_STOP_UNKNOWN',
         'Verifier termination is unconfirmed',

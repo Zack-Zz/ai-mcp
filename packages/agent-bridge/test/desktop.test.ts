@@ -366,7 +366,9 @@ describe('passive workspace updates', () => {
     const work = await send();
     const active = await report(work, 'B', 'running');
     await writeFile(join(root, 'server', 'answer.txt'), 'progress');
-    const changed = await call('watch', { cursor: active.cursor, waitMs: 100 });
+    // Real git probes can take up to 750 ms on a loaded desktop. The separate
+    // stalled-probe test checks short watch deadlines independently.
+    const changed = await call('watch', { cursor: active.cursor, waitMs: 1000 });
     expect(changed.events).toEqual([
       expect.objectContaining({ reason: 'workspace-activity', phase: 'running', slot: 'B' })
     ]);
@@ -377,7 +379,7 @@ describe('passive workspace updates', () => {
     await writeFile(join(root, 'server', 'answer.txt'), 'another progress update');
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1100);
     try {
-      const further = await call('watch', { cursor: quiet.cursor, waitMs: 100 });
+      const further = await call('watch', { cursor: quiet.cursor, waitMs: 1000 });
       expect(further.events).toEqual([
         expect.objectContaining({ reason: 'workspace-activity', phase: 'running' })
       ]);
@@ -731,17 +733,28 @@ it('pauses new work at warning, allows stopping a peer and resumes from the orig
     await report(work, 'B', 'sent');
     reading.mockResolvedValue('warning');
     await expect(send('F')).rejects.toMatchObject({ code: 'MEMORY_PRESSURE_RETRY' });
-    expect((await call('get')).tasks[1]!.phase).toBe('ready');
+    expect((await call('get')).tasks[1]!.phase).toBe('waiting_resource');
     await call('cancel', { slot: 'B' });
     const stop = await send();
     expect(stop.tasks[0]!.action?.kind).toBe('stop');
     await report(stop, 'B', 'stopped', proof);
     reading.mockResolvedValue('normal');
+    await vi.waitFor(async () => expect((await call('get')).tasks[1]!.phase).toBe('ready'), {
+      timeout: 4000,
+      interval: 100
+    });
+    expect(
+      await app.dispatch('origin', 'desktop.wait-decision', { ...group, waitMs: 0 })
+    ).toMatchObject({
+      batch: {
+        events: expect.arrayContaining([expect.objectContaining({ kind: 'resource-ready' })])
+      }
+    });
     expect((await send('F')).tasks[1]!.action?.kind).toBe('work');
   } finally {
     reading.mockRestore();
   }
-});
+}, 10000);
 
 it('recovers only journaled desktop CLI writes across unrelated configuration changes', async () => {
   const { runCli } = await import('../src/entrypoints/cli.js');
@@ -788,4 +801,184 @@ it('recovers only journaled desktop CLI writes across unrelated configuration ch
   } finally {
     vi.unstubAllEnvs();
   }
+});
+
+describe('long desktop coordination', () => {
+  const wait = (listener = false) =>
+    app.dispatch('origin', 'desktop.wait-decision', { ...group, waitMs: 0, listener }) as Promise<{
+      batch: null | { batchId: string; events: { slot: string; kind: string }[] };
+    }>;
+  it('pins the notification, merges intervening events on pickup, then releases only the next batch', async () => {
+    await enabled();
+    await bind();
+    await bind('F');
+    const z = await send();
+    expect(z.tasks[0]!.action?.prompt).toMatch(/plan.*independently/i);
+    await report(z, 'B', 'sent');
+    const a = await send('F');
+    await report(a, 'F', 'sent');
+    await report(z, 'B', 'blocked');
+    const batchId = (await wait(true)).batch!.batchId;
+    const receipt = { batchId, notificationId: 'n1' };
+    await call('delivery', { ...receipt, status: 'dispatching' });
+    await report(a, 'F', 'blocked');
+    expect((await wait(true)).batch).toBeNull();
+    await call('delivery', { ...receipt, status: 'submitted' });
+    expect(await wait()).toMatchObject({
+      batch: { batchId, events: [{ slot: 'B' }, { slot: 'F' }] }
+    });
+    await expect(call('ack', { batchId })).resolves.toMatchObject({
+      batchId,
+      events: [{ slot: 'B' }, { slot: 'F' }]
+    });
+    await report(z, 'B', 'running');
+    await report(z, 'B', 'blocked');
+    expect((await wait(true)).batch).toBeNull();
+    await expect(call('finish-decision', { batchId: 'stale' })).rejects.toMatchObject({
+      code: 'STATE_CONFLICT'
+    });
+    await call('finish-decision', { batchId });
+    expect((await wait(true)).batch?.events).toMatchObject([{ slot: 'B' }]);
+    expect(await call('get')).toMatchObject({ coordination: { wakeCount: 1, pendingEvents: 1 } });
+  });
+  it('arbitrates simultaneous listeners and keeps an ambiguous delivery reserved across restart', async () => {
+    await enabled();
+    await bind();
+    const t = await send();
+    await report(t, 'B', 'blocked');
+    const batchId = (await wait()).batch!.batchId;
+    const results = await Promise.all(
+      ['x', 'y'].map((notificationId) =>
+        call('delivery', { notificationId, batchId, status: 'dispatching' })
+      )
+    );
+    expect(results).toMatchObject([{ reserved: true }, { reserved: false }]);
+    await app.close();
+    app = await BridgeApplication.open(config);
+    expect((await wait(true)).batch).toBeNull();
+    expect(await call('get')).toMatchObject({ coordination: { status: 'unknown' } });
+    expect((await wait()).batch?.events).toMatchObject([{ kind: 'unknown' }]);
+    await call('ack', { batchId });
+    await app.close();
+    app = await BridgeApplication.open(config);
+    expect(await call('get')).toMatchObject({
+      coordination: { status: 'claimed', decisionId: batchId }
+    });
+    await call('finish-decision', { batchId });
+  });
+  it('defers reserving a downstream checkout and creating its baseline', async () => {
+    await enabled();
+    for (const slot of ['B', 'F']) await call('cancel', { slot });
+    await call('create', {
+      groupId: 'graph',
+      tasks: [tasks[0], { ...tasks[1], dependsOn: ['B'] }]
+    });
+    await expect(
+      call('create', { groupId: 'standalone', tasks: [tasks[1]] })
+    ).resolves.toMatchObject({ groupId: 'standalone' });
+  });
+  it('keeps pressure holds over restart, waits for stable recovery then resumes a verification', async () => {
+    const pressure = await import('../src/runtime/memory-pressure.js');
+    const reading = vi.spyOn(pressure, 'memoryPressure').mockResolvedValue('normal');
+    try {
+      await enabled();
+      await bind();
+      await report(await send(), 'B', 'stopped', proof);
+      await writeFile(join(root, 'server', 'answer.txt'), 'correct');
+      reading.mockResolvedValue('critical');
+      await call('verify', { slot: 'B' });
+      await vi.waitFor(async () =>
+        expect(await call('get')).toMatchObject({
+          tasks: [{ phase: 'waiting_resource', resourceWait: { operation: 'verify' } }, {}]
+        })
+      );
+      await app.close();
+      app = await BridgeApplication.open(config);
+      expect((await wait()).batch).toBeNull();
+      reading.mockResolvedValue('normal');
+      await vi.waitFor(async () => expect((await call('get')).tasks[0]?.phase).toBe('review'), {
+        timeout: 6500,
+        interval: 100
+      });
+      expect((await wait()).batch?.events[0]?.kind).toBe('review');
+    } finally {
+      reading.mockRestore();
+    }
+  }, 10000);
+});
+
+it('preserves partial success when pressure prevents a later check and resumes without a second launch of the first', async () => {
+  const pressure = await import('../src/runtime/memory-pressure.js');
+  const reading = vi.spyOn(pressure, 'memoryPressure').mockResolvedValue('normal');
+  const count = join(root, 'verification-count');
+  try {
+    await app.close();
+    config = parseConfig({
+      ...config,
+      projects: config.projects.map((p) => ({
+        ...p,
+        verifications: [
+          {
+            id: 'once',
+            command: process.execPath,
+            args: ['-e', "require('fs').appendFileSync(" + JSON.stringify(count) + ",'1')"]
+          },
+          ...p.verifications
+        ]
+      })),
+      desktopProfiles: [
+        { engine: 'zcode', projectId: 'server', desktopProject: 'server', appVersion: '1' }
+      ]
+    });
+    app = await BridgeApplication.open(config);
+    await call('create', {
+      tasks: [
+        { ...tasks[0], taskSpec: { ...tasks[0]!.taskSpec, verificationIds: ['once', 'check'] } }
+      ]
+    });
+    await bind();
+    await report(await send(), 'B', 'stopped', proof);
+    await writeFile(join(root, 'server', 'answer.txt'), 'correct');
+    reading
+      .mockResolvedValueOnce('normal')
+      .mockResolvedValueOnce('warning')
+      .mockResolvedValue('normal');
+    await call('verify', { slot: 'B' });
+    await vi.waitFor(
+      async () => expect((await call('get')).tasks[0]?.phase).toBe('waiting_resource'),
+      { timeout: 1800 }
+    );
+    await vi.waitFor(async () => expect((await call('get')).tasks[0]?.phase).toBe('review'), {
+      timeout: 6000
+    });
+    const { readFile } = await import('node:fs/promises');
+    expect(await readFile(count, 'utf8')).toBe('1');
+  } finally {
+    reading.mockRestore();
+  }
+}, 10000);
+
+it('reconciles a cleared alert after submission and returns unfinished work to a restarted foreground listener', async () => {
+  await enabled();
+  await bind();
+  const turn = await send();
+  await report(turn, 'B', 'blocked');
+  const wait = () =>
+    app.dispatch('origin', 'desktop.wait-decision', {
+      ...group,
+      hostWait: true,
+      waitMs: 0
+    }) as Promise<{ batch: { batchId: string } }>;
+  const batchId = (await wait()).batch.batchId;
+  const receipt = { batchId, notificationId: 'n1' };
+  await call('delivery', { ...receipt, status: 'dispatching' });
+  await call('delivery', { ...receipt, status: 'submitted' });
+  await report(turn, 'B', 'running');
+  await expect(wait()).resolves.toMatchObject({
+    batch: { batchId, events: [{ slot: 'B', kind: 'reconcile' }] }
+  });
+  await call('ack', { batchId });
+  await expect(wait()).resolves.toMatchObject({ batch: null, activeDecision: { batchId } });
+  await call('finish-decision', { batchId });
+  await expect(wait()).resolves.toMatchObject({ batch: null });
 });

@@ -50,3 +50,18 @@ export type {
   ReadArtifactArgs,
   ArtifactPage
 } from './contracts/operations.js';
+
+export {
+  createQuietMcpServer,
+  runQuietAdapter,
+  runSidecar,
+  type QuietBinding,
+  type QuietClient
+} from './quiet/index.js';
+export {
+  sendZCodeRemote,
+  type RemoteJob,
+  type RemoteOptions,
+  type RemotePage,
+  type RemoteLease
+} from './quiet/remote.js';

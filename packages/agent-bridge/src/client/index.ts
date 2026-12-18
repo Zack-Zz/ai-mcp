@@ -132,7 +132,12 @@ export class BridgeClient {
       'Runtime did not authenticate within its startup bound'
     );
   }
-  public async dispatch(operation: string, args: unknown = {}): Promise<unknown> {
+  public async dispatch(
+    operation: string,
+    args: unknown = {},
+    signal?: AbortSignal
+  ): Promise<unknown> {
+    if (signal?.aborted) throw new BridgeError('REQUEST_ABORTED', 'Bridge request was cancelled');
     if (!OPERATIONS.has(operation))
       throw new BridgeError('INVALID_ARGUMENT', 'Unknown Bridge control operation');
     const request = signRequest(
@@ -159,10 +164,22 @@ export class BridgeClient {
         if (settled) return;
         settled = true;
         if (deadline) clearTimeout(deadline);
+        signal?.removeEventListener('abort', abort);
         socket.destroy();
         if (error) reject(error);
         else resolve(value);
       };
+      const abort = () =>
+        finish(
+          new BridgeError(
+            'REQUEST_ABORTED',
+            'Bridge request was cancelled; reconcile any persisted claim',
+            sent ? 'unknown' : 'not_started'
+          )
+        );
+      signal?.addEventListener('abort', abort, { once: true });
+      if (signal?.aborted) abort();
+      if (settled) return;
       deadline = setTimeout(
         () =>
           finish(
@@ -175,6 +192,7 @@ export class BridgeClient {
         this.timeoutMs
       );
       socket.once('connect', () => {
+        if (settled) return;
         sent = true;
         socket.write(frame);
       });

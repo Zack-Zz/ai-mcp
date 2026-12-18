@@ -26,7 +26,7 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   for (const done of cleanup.splice(0).reverse()) await done();
 });
-async function fixture() {
+async function fixture(hooks = false) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'desktop-artifact-')));
   const repo = join(root, 'repo');
   await mkdir(repo);
@@ -48,6 +48,7 @@ async function fixture() {
   const config = parseConfig({
     schemaVersion: 1,
     stateRoot: join(root, 'state'),
+    ...(hooks ? { desktopInbox: join(root, 'inbox') } : {}),
     engines: { codex: { command: 'fixture' } },
     projects: [{ id: 'p', repoRoot: repo }],
     clients: [
@@ -202,4 +203,147 @@ describe('desktop artifact retrieval', () => {
       tasks: [{ phase: 'cancelled' }]
     });
   });
+});
+
+import * as workspaces from '../src/workspaces/index.js';
+import { beforeEach } from 'vitest';
+describe('decision-only delivery', () => {
+  beforeEach(() => {
+    vi.spyOn(memory, 'memoryPressure').mockResolvedValue('normal');
+  });
+  const group = { groupId: 'g', coordinatorSessionId: 'chat' };
+  const wait = (f: Awaited<ReturnType<typeof fixture>>, waitMs = 0) =>
+    f.app.dispatch('origin', 'desktop.wait-decision', { ...group, waitMs }) as Promise<{
+      groupId: string;
+      batch: null | { batchId: string; events: Array<{ slot: string; kind: string }> };
+    }>;
+  async function bind(f: Awaited<ReturnType<typeof fixture>>) {
+    const check = await f.claim();
+    await f.report(check, 'confirmed', { ...f.proof, head: check.head, repoRoot: f.repo });
+  }
+  it('returns no task history on timeout and wakes for a durable blocker exactly until acknowledged', async () => {
+    const f = await fixture();
+    const { claim, report, call } = f;
+    await bind(f);
+    const work = await claim();
+    await report(work, 'running');
+    expect(await wait(f, 1)).toEqual({ groupId: 'g', batch: null });
+    const response = wait(f, 1000);
+    await report(work, 'blocked');
+    const { batch } = await response;
+    expect(batch?.events).toMatchObject([{ slot: 'B', kind: 'blocked' }]);
+    expect(await wait(f)).toEqual({ groupId: 'g', batch });
+    await expect(call('ack', { batchId: 'wrong' })).rejects.toMatchObject({
+      code: 'STATE_CONFLICT'
+    });
+    await call('ack', { batchId: batch!.batchId });
+    expect((await wait(f)).batch).toBeNull();
+    await f.reopen();
+    expect((await wait(f)).batch?.events[0]?.kind).toBe('unknown');
+  });
+  it('binds Stop to the claimed round and never accepts a hook as an idle proof', async () => {
+    const f = await fixture(true);
+    const { claim, report, call, root } = f;
+    await bind(f);
+    const work = await claim();
+    await report(work, 'running');
+    const { runCli } = await import('../src/entrypoints/cli.js');
+    const action = work.action;
+    async function publish(session: string, marker: string) {
+      const base = { session_id: session, agent_type: 'zcode', cwd: f.repo };
+      for (const evt of [
+        { hook_event_name: 'UserPromptSubmit', prompt: '[B ' + marker + '] run task' },
+        { hook_event_name: 'Stop', last_assistant_message: 'test' }
+      ]) {
+        expect(
+          await runCli(['desktop', 'hook', '--engine', 'zcode', '--inbox', join(root, 'inbox')], {
+            stdin: (async function* () {
+              yield JSON.stringify({ ...base, ...evt });
+            })(),
+            stdout: () => {},
+            stderr: () => {}
+          })
+        ).toBe(0);
+      }
+    }
+    await publish('wrong', action.marker);
+    await publish('worker-chat', 'desk-55555555-5555');
+    expect((await wait(f, 80)).batch).toBeNull();
+    await publish('worker-chat', action.marker);
+    const { batch } = await wait(f, 1800);
+    expect(batch?.events).toMatchObject([{ slot: 'B', kind: 'stop' }]);
+    expect((await call('get')).tasks[0]).toMatchObject({
+      phase: 'running',
+      hook: { kind: 'stop' }
+    });
+    await expect(call('verify', { slot: 'B' })).rejects.toThrow(/Stop/);
+    await call('ack', { batchId: batch!.batchId });
+    await publish('worker-chat', action.marker);
+    expect((await wait(f, 80)).batch).toBeNull();
+  });
+
+  it('reports each failed verification even when the verifier throws before capturing the delivery', async () => {
+    const f = await fixture();
+    const { claim, report, call, app, proof } = f;
+    await bind(f);
+    await report(await claim(), 'stopped', proof);
+    const capture = vi
+      .spyOn(workspaces, 'captureDelivery')
+      .mockRejectedValue(new Error('fixture cannot capture'));
+    try {
+      const getBatch = async () => {
+        await call('verify', { slot: 'B' });
+        const { batch } = (await app.dispatch('origin', 'desktop.wait-decision', {
+          ...group,
+          waitMs: 500
+        })) as { batch: { batchId: string } | null };
+        expect(batch).not.toBeNull();
+        await call('ack', { batchId: batch!.batchId });
+        await call('finish-decision', { batchId: batch!.batchId });
+        return batch!.batchId;
+      };
+      const first = await getBatch();
+      expect(await getBatch()).not.toBe(first);
+    } finally {
+      capture.mockRestore();
+    }
+  });
+});
+
+it('keeps a stop that reached the inbox during an outage as recovery evidence, without releasing the task', async () => {
+  vi.spyOn(memory, 'memoryPressure').mockResolvedValue('normal');
+  const f = await fixture(true);
+  const check = await f.claim();
+  await f.report(check, 'confirmed', { ...f.proof, head: check.head, repoRoot: f.repo });
+  const work = await f.claim();
+  await f.report(work, 'running');
+  await f.app.close();
+  const { receiveHook } = await import('../src/application/desktop-hooks.js');
+  const payload = { session_id: 'worker-chat', agent_type: 'zcode', cwd: f.repo };
+  const box = join(f.root, 'inbox');
+  await receiveHook('zcode', box, {
+    ...payload,
+    hook_event_name: 'UserPromptSubmit',
+    prompt: '[B ' + work.action.marker + '] demo'
+  });
+  await receiveHook('zcode', box, { ...payload, hook_event_name: 'Stop' });
+  await f.reopen();
+  await vi.waitFor(async () =>
+    expect((await f.call('get')).tasks[0]).toMatchObject({
+      phase: 'unknown',
+      hook: { kind: 'stop' }
+    })
+  );
+  await expect(f.call('verify', { slot: 'B' })).rejects.toThrow();
+});
+
+it('shows pressure on the observer without changing readiness or starting work', async () => {
+  const f = await fixture();
+  vi.spyOn(memory, 'memoryPressure').mockResolvedValue('warning');
+  const response = await f.app.dispatch('origin', 'desktop.watch', {
+    groupId: 'g',
+    coordinatorSessionId: 'chat',
+    resources: true
+  });
+  expect(response).toMatchObject({ memoryPressure: 'warning', tasks: [{ phase: 'pending' }] });
 });

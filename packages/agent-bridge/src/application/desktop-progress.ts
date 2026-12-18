@@ -6,6 +6,7 @@ type Event = { cursor: number; time: string; slot?: string; phase?: string; reas
 type Probe = {
   digest: string | undefined;
   checkedAt: number;
+  intervalMs?: number;
   pending?: Promise<void>;
   phase?: DeskTask['phase'];
 };
@@ -51,15 +52,25 @@ export class DesktopProgress {
 
   private probe(task: DeskTask, rollover: () => Promise<void>) {
     const prior = this.probes.get(task.taskId);
-    if (prior?.pending || (prior && Date.now() - prior.checkedAt < 1000)) return;
-    const entry: Probe = { digest: prior?.digest, checkedAt: Date.now(), phase: task.phase };
+    if (prior?.pending || (prior && Date.now() - prior.checkedAt < (prior.intervalMs ?? 1000)))
+      return;
+    const entry: Probe = {
+      digest: prior?.digest,
+      checkedAt: Date.now(),
+      phase: task.phase,
+      intervalMs: prior?.intervalMs ?? 1000
+    };
     this.probes.set(task.taskId, entry);
     entry.pending = workspaceActivity(task.repoRoot)
       .then(async (signature) => {
-        if (this.closed || signature === undefined || this.probes.get(task.taskId) !== entry)
+        if (this.closed || this.probes.get(task.taskId) !== entry) return;
+        if (signature === undefined) {
+          entry.intervalMs = Math.min(30000, (entry.intervalMs ?? 1000) * 2);
           return;
+        }
         const changed = entry.digest !== undefined && entry.digest !== signature;
         entry.digest = signature;
+        entry.intervalMs = changed ? 1000 : Math.min(30000, (entry.intervalMs ?? 1000) * 2);
         if (!changed) return;
         if ((this.cursor + 1) % stride === 0) {
           await rollover();

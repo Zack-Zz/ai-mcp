@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "agent-bridge-worker": {
+      "command": "/absolute/bin/agent-bridge",
+      "args": [
+        "--config",
+        "/absolute/private/bridge.json",
+        "--caller-ref",
+        "worker-z",
+        "worker",
+        "mcp",
+        "--group",
+        "team",
+        "--slot",
+        "Z"
+      ]
+    }
+  }
+}

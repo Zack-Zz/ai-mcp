@@ -1,0 +1,18 @@
+{
+  "display_name": "Agent Bridge background delivery",
+  "description": "Receive delegated tasks for one explicitly configured project and conversation.",
+  "command": "/absolute/bin/agent-bridge",
+  "args": [
+    "--config",
+    "/absolute/private/bridge.json",
+    "--caller-ref",
+    "worker-a",
+    "worker",
+    "sidecar",
+    "--group",
+    "team",
+    "--slot",
+    "A"
+  ],
+  "restart_policy": "on-failure"
+}

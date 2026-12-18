@@ -90,3 +90,91 @@ describe('desktop CLI session binding', () => {
     expect((await invoke('get', body)).code).not.toBe(0);
   });
 });
+
+it('reads pending decisions without creating a write receipt', async () => {
+  vi.stubEnv('CODEX_THREAD_ID', 'thread-fixture');
+  const r = await invoke('wait-decision', { groupId: 'team', waitMs: 0 });
+  expect(r.dispatch).toHaveBeenCalledWith('desktop.wait-decision', {
+    groupId: 'team',
+    waitMs: 0,
+    coordinatorSessionId: 'thread-fixture'
+  });
+});
+it('persists only scoped observations from the native ZCode hook', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'hook-test-'));
+  roots.push(root);
+  const { readFile, readdir } = await import('node:fs/promises');
+  const call = async (event: unknown) =>
+    runCli(['desktop', 'hook', '--engine', 'zcode', '--inbox', root], {
+      stdin: (async function* () {
+        yield JSON.stringify(event);
+      })(),
+      stdout: () => {},
+      stderr: () => {}
+    });
+  const session = { session_id: 'a', cwd: root, agent_type: 'zcode' };
+  expect(
+    await call({
+      ...session,
+      hook_event_name: 'UserPromptSubmit',
+      prompt: '[api desk-12345678-1234] private text'
+    })
+  ).toBe(0);
+  expect(
+    await call({ ...session, hook_event_name: 'Stop', last_assistant_message: 'private reply' })
+  ).toBe(0);
+  const entries = await readdir(root);
+  const rows = await Promise.all(
+    entries.filter((n) => n.endsWith('.event')).map((n) => readFile(join(root, n), 'utf8'))
+  );
+  expect(rows.join()).toContain('"kind":"stop"');
+  expect(rows.join()).not.toMatch(/private text|private reply/);
+});
+
+it('recovers the read-only wake wait on a replaced runtime without bootstrap or replaying a write', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'wake-reconnect-'));
+  roots.push(root);
+  vi.stubEnv('CODEX_THREAD_ID', 'thread-fixture');
+  const config = join(root, 'config.json');
+  await writeFile(
+    config,
+    JSON.stringify({
+      schemaVersion: 1,
+      stateRoot: join(root, 'state'),
+      projects: [{ id: 'p', repoRoot: root }],
+      engines: { codex: { command: 'fixture' } },
+      clients: [{ id: 'terminal', role: 'controller' }]
+    }),
+    { mode: 0o600 }
+  );
+  const { BridgeError } = await import('../src/contracts/errors.js');
+  const initial = vi
+    .fn()
+    .mockRejectedValue(new BridgeError('CONNECTION_CLOSED', 'fixture disconnected', 'unknown'));
+  const resumed = vi.fn().mockResolvedValue({ groupId: 'fixture', batch: null, complete: true });
+  const connect = vi
+    .fn()
+    .mockResolvedValueOnce({ dispatch: initial })
+    .mockResolvedValueOnce({ dispatch: resumed });
+  const code = await runCli(
+    [
+      'desktop',
+      'wake',
+      '--group',
+      'fixture',
+      '--socket',
+      '/no/socket',
+      '--config',
+      config,
+      '--json'
+    ],
+    { connect, stdout: () => {}, stderr: () => {} }
+  );
+  expect(code).toBe(0);
+  expect(connect.mock.calls[1]![1]).toEqual({ callerRef: 'terminal' });
+  expect(resumed).toHaveBeenCalledWith(
+    'desktop.wait-decision',
+    expect.objectContaining({ groupId: 'fixture', coordinatorSessionId: 'thread-fixture' }),
+    expect.any(AbortSignal)
+  );
+});

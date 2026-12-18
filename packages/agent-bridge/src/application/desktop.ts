@@ -1,58 +1,43 @@
-import { contextFingerprint } from '../workspaces/context.js';
-import { randomUUID } from 'node:crypto';
-import { workspaceActivity } from '../workspaces/activity.js';
+import { closeCancellation, observeRound } from './desktop-rounds.js';
+import { BridgeError } from '../contracts/errors.js';
+import {
+  recoverGroup,
+  groupTransition,
+  checkGroupContext,
+  checkGroupInputs,
+  registration,
+  prepareGroup,
+  createGroupTask,
+  groupView,
+  replaceTask,
+  type Host,
+  type Group,
+  type Update
+} from './desktop-groups.js';
+import { DesktopWorkers, finishCandidate, workerReport } from './desktop-workers.js';
+import { verifyDesktop } from './desktop-verification.js';
+import { privateDirectory } from '../client/security.js';
 import type { Artifact } from '../contracts/types.js';
 import { memoryPressure } from '../runtime/memory-pressure.js';
 import { DesktopProgress } from './desktop-progress.js';
-import { verificationIdle } from '../workspaces/verification.js';
-import { BridgeError } from '../contracts/errors.js';
-import { type DesktopPlan, type DesktopWrite, parseDesktop } from '../contracts/desktop.js';
+import { recordDecision, replayDecision } from './desktop-notifications.js';
+import { ResourceRecovery, holdTask, releaseHold, ResourceHold } from './desktop-resources.js';
+import { DecisionSignal } from './decisions.js';
+import {
+  registerMcpRound,
+  listenInbox,
+  matchHook,
+  sameHook,
+  type Observation
+} from './desktop-hooks.js';
+import { type DesktopWrite, parseDesktop } from '../contracts/desktop.js';
 import type { BridgeConfig, Caller, ProjectConfig } from '../contracts/validation.js';
 import { type Journal, digest } from '../runtime/journal.js';
-import {
-  inspectWorkspace,
-  prepareWorkspace,
-  inspectDesktopInputs,
-  captureDelivery
-} from '../workspaces/index.js';
-import {
-  claimAction,
-  recordAction,
-  checkGraph,
-  ensure,
-  occupied,
-  ended,
-  type DeskTask
-} from './desktop-actions.js';
+import { prepareWorkspace, inspectDesktopInputs } from '../workspaces/index.js';
+import { reconcile, ensure, ended, type DeskTask } from './desktop-actions.js';
 
-type Group = {
-  groupId: string;
-  owner: string;
-  session: string;
-  configHash: string;
-  tasks: DeskTask[];
-  artifactIndex?: Record<string, Artifact[]>;
-};
-type Update = { group: Group; slot?: string; reason: string; key?: string; hash?: string };
 type TaskWrite = Exclude<DesktopWrite, { verb: 'create' }>;
 type Creating = Extract<DesktopWrite, { verb: 'create' }>;
-function reconcile() {
-  return {
-    actionId: randomUUID(),
-    marker: 'reconcile-' + randomUUID(),
-    kind: 'reconcile' as const,
-    prompt:
-      'Read-only recovery. Do not send or restart work. Confirm the original session round, queue and background tools are all stopped.',
-    expiresAt: 0
-  };
-}
-function replaceTask(group: Group, task: DeskTask): Group {
-  return { ...group, tasks: group.tasks.map((t) => (t.taskId === task.taskId ? task : t)) };
-}
-type Host = {
-  serialize<T>(fn: () => Promise<T>): Promise<T>;
-  nativeBusy(root: string): boolean;
-};
 const keyOf = (caller: string, id: string) => JSON.stringify([caller, id]);
 const groupKey = (g: Group) => keyOf(g.owner, g.groupId);
 
@@ -63,6 +48,108 @@ export class DesktopCoordinator {
   private progress = new Map<string, DesktopProgress>();
   private jobs = new Map<string, { controller: AbortController; done: Promise<void> }>();
   private closed = false;
+  private listenerKind = new Map<string, 'host' | 'wake'>();
+  private listenerUntil = new Map<string, number>();
+  private recovery = new ResourceRecovery(
+    () => this.tasks().some((t) => t.phase === 'waiting_resource'),
+    async (recover) => this.resumeWaiting(recover)
+  );
+  private workers = new DesktopWorkers({
+    find: (worker, group, slot) => {
+      if (![...this.groups.values()].some((g) => g.groupId === group)) {
+        ensure(
+          this.config.desktopProfiles?.some((p) => p.workerRef === worker.id),
+          'No profile is registered for this worker',
+          'POLICY_DENIED'
+        );
+        return;
+      }
+      return this.assignment(worker, group, slot);
+    },
+    claim: async (a, id, signal) => {
+      const args = {
+        verb: 'claim' as const,
+        groupId: a.team.groupId,
+        coordinatorSessionId: a.team.session,
+        requestId: id,
+        slot: a.task.slot,
+        focus: 'clear' as const,
+        resume: false
+      };
+      await this.write(a.owner, a.key, args, { reason: 'worker-claim' }, signal);
+      const claimed = this.get(a.key, a.owner).tasks.find((t) => t.taskId === a.task.taskId)!;
+      await registerMcpRound(this.config.desktopInbox!, claimed);
+      const current = this.get(a.key, a.owner).tasks.find((t) => t.taskId === a.task.taskId)!;
+      ensure(
+        !current.cancelling && current.action?.actionId === claimed.action?.actionId,
+        'Assignment was revoked'
+      );
+      return current;
+    },
+    report: (worker, r, hash) =>
+      this.commit(async () => {
+        this.assertOpen();
+        const { key, owner, task } = this.assignment(worker, r.groupId, r.slot);
+        const prior = this.receipts.get(keyOf(worker.id, r.requestId));
+        if (prior) ensure(prior === hash, 'Worker request already used', 'IDEMPOTENCY_CONFLICT');
+        const late =
+          r.status === 'running' &&
+          task.lastActionId === r.actionId &&
+          task.lastMarker === r.marker &&
+          r.sessionId === task.sessionId;
+        if (prior || late)
+          return {
+            groupId: r.groupId,
+            slot: r.slot,
+            phase: task.phase,
+            cancelling: !!task.cancelling,
+            replayed: true
+          };
+        const next = finishCandidate(workerReport(task, r));
+        const group = replaceTask(this.get(key, owner), next);
+        await this.save({
+          group,
+          slot: task.slot,
+          key: keyOf(worker.id, r.requestId),
+          hash,
+          reason: 'worker-' + r.status
+        });
+        if (next.phase === 'verifying') this.verify(group, next);
+        return {
+          groupId: r.groupId,
+          slot: r.slot,
+          phase: next.phase,
+          cancelling: !!next.cancelling
+        };
+      })
+  });
+  private assignment(worker: Caller, groupId: string, slot: string) {
+    const groups = [...this.groups.values()].filter(
+      (g) =>
+        g.quietMode &&
+        g.groupId === groupId &&
+        g.tasks.some((t) => t.workerRef === worker.id && t.slot === slot)
+    );
+    const team = groups[0];
+    const owner = this.config.clients.find((c) => c.id === team?.owner);
+    const task = team?.tasks.find((t) => t.slot === slot);
+    ensure(
+      groups.length === 1 &&
+        team &&
+        owner &&
+        task &&
+        task.sessionId === worker.sessionId &&
+        worker.projectIds?.includes(task.projectId),
+      'Worker not bound to this task',
+      'POLICY_DENIED'
+    );
+    const key = groupKey(team);
+    this.get(key, owner);
+    ensure(!this.drift(team), 'Desktop registration changed', 'CONFIG_MISMATCH');
+    return { key, owner, task, team };
+  }
+  private readonly signals = new Map<string, DecisionSignal>();
+  private closeInbox?: () => Promise<void>;
   private reservations = new Set<string>();
   private preparing = new Set<string>();
   private pending = new Map<string, { hash: string; done: Promise<unknown> }>();
@@ -82,6 +169,10 @@ export class DesktopCoordinator {
   private apply(entry: Update, cursor: number, time: string) {
     const key = groupKey(entry.group);
     this.groups.set(key, entry.group);
+    const signal = this.signals.get(key) ?? new DecisionSignal();
+    this.signals.set(key, signal);
+    signal.notify();
+    this.workers.notify();
     if (entry.key && entry.hash) this.receipts.set(entry.key, entry.hash);
     const timeline = this.progress.get(key) ?? new DesktopProgress();
     this.progress.set(key, timeline);
@@ -98,82 +189,69 @@ export class DesktopCoordinator {
         this.apply(row.data as Update, row.sequence, row.timestamp);
     }
     for (const group of this.groups.values()) {
-      const next = structuredClone(group);
-      let changed = false;
-      for (const task of next.tasks) {
-        if ((occupied(task) && task.phase !== 'yielded') || task.phase === 'verifying') {
-          task.note =
-            'Runtime restarted. Reconcile the previous turn and any running commands before continuing.';
-          if (task.phase === 'verifying' && !task.action) task.action = reconcile();
-          task.phase = 'unknown';
-          changed = true;
-        }
-      }
-      if (changed) await this.save({ group: next, reason: 'recovery' });
+      const next = recoverGroup(group);
+      if (next) await this.save({ group: next, reason: 'recovery' });
     }
+    this.recovery.arm();
+    if (this.config.desktopInbox)
+      this.closeInbox = await listenInbox(await privateDirectory(this.config.desktopInbox), (e) =>
+        this.ingest(e)
+      );
+  }
+  private ingest(e: Observation) {
+    return this.commit(async () => {
+      this.assertOpen();
+      const matches = [...this.groups.values()].flatMap((g) =>
+        g.tasks.filter((t) => matchHook(t, e)).map((t) => ({ g, t }))
+      );
+      if (matches.length !== 1) return;
+      const { g, t } = matches[0]!;
+      if (this.drift(g) || sameHook(t.hook, e)) return;
+      if (e.kind === 'submitted' && t.hook) return;
+      if (e.permissionDigest && t.permissionReceipts?.includes(e.permissionDigest)) return;
+      const next = finishCandidate(observeRound(t, e));
+      const group = replaceTask(g, next);
+      await this.save({ group, slot: t.slot, reason: 'hook-' + e.kind });
+      if (next.phase === 'verifying') this.verify(group, next);
+    });
   }
   private async save(update: Update) {
+    if (update.slot) {
+      const target = update.group.tasks.find((t) => t.slot === update.slot)!;
+      update = {
+        ...update,
+        group: replaceTask(update.group, { ...target, updatedAt: new Date().toISOString() })
+      };
+    }
     const row = await this.journal.append('desktop.changed', update);
     this.apply(update, row.sequence, row.timestamp);
+    this.recovery.arm();
   }
   private tasks() {
     return Array.from(this.groups.values()).flatMap((group) => group.tasks);
   }
   busy(root: string) {
     return (
-      this.reservations.has(root) || this.tasks().some((t) => !ended(t) && t.repoRoot === root)
+      this.reservations.has(root) ||
+      this.tasks().some((t) => !ended(t) && !t.deferred && t.repoRoot === root)
     );
   }
   private view(group: Group) {
-    const timeline = this.progress.get(groupKey(group))!;
-    return structuredClone({
-      groupId: group.groupId,
-      cursor: timeline.cursor,
-      ...(this.drift(group) ? { recoveryOnly: true } : {}),
-      mode: 'codex-assisted',
-      tasks: group.tasks.map((t) => ({
-        slot: t.slot,
-        taskId: t.taskId,
-        engine: t.engine,
-        projectId: t.projectId,
-        desktopProject: t.desktopProject,
-        appVersion: t.appVersion,
-        readOnly: t.readOnly,
-        repoRoot: t.repoRoot,
-        head: t.head,
-        phase: t.phase,
-        sessionId: t.sessionId,
-        dependsOn: t.dependsOn,
-        action: t.action,
-        issues: t.issues,
-        note: t.note,
-        cancelling: t.cancelling,
-        delivery: t.delivery
-      }))
-    });
-  }
-  private registration(tasks: DeskTask[]) {
-    return digest(
-      tasks.map((t) => {
-        const project = this.config.projects.find((p) => p.id === t.projectId);
-        return {
-          profile: this.config.desktopProfiles?.find(
-            (p) => p.engine === t.engine && p.projectId === t.projectId
-          ),
-          project: project && {
-            ...project,
-            verifications: t.spec.verificationIds.map((id) =>
-              project.verifications.find((v) => v.id === id)
-            )
-          }
-        };
-      })
+    const key = groupKey(group);
+    return groupView(
+      group,
+      this.progress.get(key)!.cursor,
+      this.drift(group),
+      !!this.config.desktopInbox,
+      this.listenerUntil.get(key),
+      this.listenerKind.get(key),
+      this.verificationWaiting
     );
   }
   private drift(group: Group) {
     // An older journal binds the whole config. Never silently rebind a changed registration.
     return (
-      group.configHash !== this.registration(group.tasks) &&
+      group.configHash !== registration(this.config, group.tasks) &&
       group.configHash !== digest(this.config)
     );
   }
@@ -231,29 +309,14 @@ export class DesktopCoordinator {
     );
     return project;
   }
-  private async prepare(caller: Caller, plan: DesktopPlan) {
-    checkGraph(plan);
-    const roots = new Set<string>();
-    const entries = [];
-    for (const task of plan.tasks) {
-      const profile = this.config.desktopProfiles?.find(
-        (p) => p.engine === task.engine && p.projectId === task.projectId
-      );
-      ensure(profile, 'A matching desktop profile is required', 'UNSUPPORTED_CAPABILITY');
-      const project = this.project(caller, task.projectId);
-      const inspection = await inspectWorkspace(project, 'existing', task.taskSpec);
-      ensure(!roots.has(inspection.repoRoot), 'Only one task per repository', 'WORKSPACE_BUSY');
-      roots.add(inspection.repoRoot);
-      ensure(
-        !this.busy(inspection.repoRoot) && !this.host.nativeBusy(inspection.repoRoot),
-        'Workspace in use',
-        'WORKSPACE_BUSY'
-      );
-      entries.push({ task, profile, project, inspection });
-    }
-    return entries;
-  }
-  async dispatch(caller: Caller, operation: string, input: unknown): Promise<unknown> {
+  async dispatch(
+    caller: Caller,
+    operation: string,
+    input: unknown,
+    signal?: AbortSignal
+  ): Promise<unknown> {
+    if (operation.startsWith('worker.'))
+      return this.workers.dispatch(caller, operation, input, signal);
     // A replay-only request must match the original operation fingerprint.
     const replayOnly =
       input !== null &&
@@ -276,12 +339,47 @@ export class DesktopCoordinator {
     );
     const key = keyOf(caller.id, args.groupId);
     if (args.verb === 'get') return this.view(this.get(key, caller));
-    if (args.verb === 'watch') return this.watch(caller, key, args.cursor, args.waitMs);
+    if (args.verb === 'wait-decision') {
+      const group = this.get(key, caller);
+      if (args.transport)
+        ensure(
+          group.wakeTransport === args.transport && !this.drift(group),
+          'Wake transport or registration mismatch',
+          'POLICY_DENIED'
+        );
+      if (args.listener || args.hostWait) {
+        this.listenerUntil.set(key, Date.now() + args.waitMs + 10000);
+        this.listenerKind.set(key, args.listener ? 'wake' : 'host');
+      }
+      return this.signals
+        .get(key)!
+        .wait(
+          () => this.get(key, caller),
+          args.waitMs,
+          args.afterBatchId,
+          args.listener,
+          args.hostWait
+        );
+    }
+    if (args.verb === 'watch') {
+      const snapshot = await this.watch(caller, key, args.cursor, args.waitMs);
+      if (!args.resources) return snapshot;
+      if (!this.pressure || Date.now() - this.pressure.at > 5000)
+        this.pressure = { at: Date.now(), reading: memoryPressure() };
+      return { ...snapshot, memoryPressure: await this.pressure.reading };
+    }
     if (args.verb === 'preflight') {
-      const entries = await this.prepare(caller, args);
+      const entries = await prepareGroup(
+        this.config,
+        caller,
+        args,
+        (c, id) => this.project(c, id),
+        (root) => this.busy(root),
+        (root) => this.host.nativeBusy(root)
+      );
       return {
         groupId: args.groupId,
-        mode: 'codex-assisted',
+        mode: args.quietMode ? 'background' : 'codex-assisted',
         tasks: entries.map(({ task, profile, inspection }) => ({
           ...profile,
           slot: task.slot,
@@ -293,6 +391,12 @@ export class DesktopCoordinator {
       };
     }
     this.assertOpen();
+    if (args.verb === 'claim')
+      ensure(
+        !this.get(key, caller).quietMode,
+        'Background work cannot use GUI claims',
+        'POLICY_DENIED'
+      );
     const receipt = keyOf(caller.id, args.requestId);
     const hash = digest(args);
     const prior = this.receipts.get(receipt);
@@ -303,8 +407,14 @@ export class DesktopCoordinator {
         'Desktop request was already used',
         'IDEMPOTENCY_CONFLICT'
       );
-      if (pending) await pending.done;
-      return { ...this.view(this.get(key, caller)), replayed: true };
+      if (pending) {
+        const result = await pending.done;
+        if (args.verb === 'delivery' && !this.receipts.has(receipt)) return result;
+      }
+      const replay = this.get(key, caller);
+      return 'batchId' in args
+        ? replayDecision(replay, args)
+        : { ...this.view(replay), replayed: true };
     }
     ensure(
       !replayOnly,
@@ -313,9 +423,23 @@ export class DesktopCoordinator {
     );
     const request = { key: receipt, hash, reason: args.verb };
     const done =
-      args.verb === 'create'
-        ? this.create(caller, key, args, request)
-        : this.write(caller, key, args, request);
+      'batchId' in args
+        ? this.commit(async () => {
+            this.assertOpen();
+            const current = this.get(key, caller);
+            if (
+              args.verb === 'ack' ||
+              args.verb === 'reconcile-notice' ||
+              (args.verb === 'delivery' && args.status === 'dispatching')
+            )
+              ensure(!this.drift(current), 'Desktop registration changed', 'CONFIG_MISMATCH');
+            const { team, reply } = recordDecision(current, args);
+            if (team) await this.save({ ...request, group: team });
+            return reply;
+          })
+        : args.verb === 'create'
+          ? this.create(caller, key, args, request)
+          : this.write(caller, key, args, request);
     this.pending.set(receipt, { hash, done });
     try {
       return await done;
@@ -324,6 +448,7 @@ export class DesktopCoordinator {
     }
   }
 
+  private pressure?: { at: number; reading: ReturnType<typeof memoryPressure> };
   private assertOpen() {
     ensure(!this.closed, 'Desktop coordinator is closing', 'RUNTIME_STOPPING');
   }
@@ -335,8 +460,15 @@ export class DesktopCoordinator {
     request: Omit<Update, 'group'>
   ) {
     ensure(!this.groups.has(key), 'Group already exists');
-    const entries = await this.prepare(caller, args);
-    const roots = entries.map((e) => e.inspection.repoRoot);
+    const entries = await prepareGroup(
+      this.config,
+      caller,
+      args,
+      (c, id) => this.project(c, id),
+      (root) => this.busy(root),
+      (root) => this.host.nativeBusy(root)
+    );
+    const roots = entries.filter((e) => !e.task.dependsOn.length).map((e) => e.inspection.repoRoot);
     await this.host.serialize(async () => {
       this.assertOpen();
       ensure(
@@ -348,43 +480,35 @@ export class DesktopCoordinator {
     });
     try {
       const tasks: DeskTask[] = [];
-      for (const { task, profile, project, inspection } of entries) {
+      for (const entry of entries) {
         this.assertOpen();
-        const taskId = 'task_' + randomUUID();
-        const binding = await prepareWorkspace(
-          this.config.stateRoot,
-          project,
-          'existing',
-          taskId,
-          task.taskSpec
-        );
-        ensure(
-          binding.baselineRef === inspection.baselineRef &&
-            binding.repoRoot === inspection.repoRoot,
-          'Source changed since preflight'
-        );
-        tasks.push({
-          ...profile,
-          ...binding,
-          taskId,
-          slot: task.slot,
-          head: binding.baselineRef,
-          contextHash: await contextFingerprint(project, task.taskSpec),
-          readOnly: project.permissionProfile === 'read-only',
-          phase: 'pending',
-          dependsOn: task.dependsOn,
-          spec: task.taskSpec,
-          issues: []
-        });
+        tasks.push(await createGroupTask(this.config, entry));
       }
       return await this.commit(async () => {
         this.assertOpen();
         ensure(!this.groups.has(key), 'Group already exists');
+        if (args.quietMode)
+          ensure(
+            ![...this.groups.values()].some(
+              (g) =>
+                g.groupId === args.groupId &&
+                g.tasks.some((t) => tasks.some((n) => t.workerRef === n.workerRef))
+            ),
+            'Worker group identity is already bound',
+            'STATE_CONFLICT'
+          );
         const group = {
+          ...(args.quietMode
+            ? {
+                quietMode: true,
+                completionPolicy: args.completionPolicy ?? ('all-complete' as const),
+                wakeTransport: args.wakeTransport ?? ('host' as const)
+              }
+            : {}),
           owner: caller.id,
           session: args.coordinatorSessionId,
           groupId: args.groupId,
-          configHash: this.registration(tasks),
+          configHash: registration(this.config, tasks),
           tasks
         };
         await this.save({ ...request, group });
@@ -395,140 +519,24 @@ export class DesktopCoordinator {
     }
   }
 
-  private transition(group: Group, original: DeskTask, args: TaskWrite) {
-    ensure(!ended(original), 'Desktop task closed');
-    const task = structuredClone(original);
-    const peers = this.tasks().filter((t) => t.taskId !== task.taskId);
-    if (this.drift(group)) {
-      ensure(
-        args.verb === 'cancel' ||
-          (task.cancelling && (args.verb === 'claim' || args.verb === 'report')),
-        'Desktop registration changed. Only cancellation and reconciliation are available',
-        'CONFIG_MISMATCH'
-      );
-    }
-    switch (args.verb) {
-      case 'claim':
-        claimAction(task, args, peers);
-        ensure(
-          !task.cancelling || task.phase === 'yielded' || task.action?.kind === 'stop',
-          'Only stop actions are allowed during cancellation'
-        );
-        break;
-      case 'report':
-        recordAction(task, args, peers);
-        break;
-      case 'feedback':
-        ensure(
-          !task.cancelling &&
-            task.sessionId &&
-            task.action?.kind !== 'check' &&
-            !['unknown', 'verifying', 'ready', 'claimed', 'yielded'].includes(task.phase),
-          'No confirmed desktop work to correct'
-        );
-        ensure(
-          !task.issues.some((i) => i.issueId === args.issueId),
-          'Duplicate correction',
-          'IDEMPOTENCY_CONFLICT'
-        );
-        task.issues.push({ issueId: args.issueId, message: args.message, sent: false });
-        if (task.phase === 'review') task.phase = 'stopped';
-        break;
-      case 'cancel':
-        if (
-          task.phase === 'verifying' ||
-          occupied(task) ||
-          (task.phase === 'yielded' && task.cancelling)
-        )
-          task.cancelling = true;
-        else task.phase = 'cancelled';
-        break;
-      case 'verify':
-        ensure(
-          ['stopped', 'failed', 'review'].includes(task.phase) &&
-            !task.issues.some((i) => !i.applied),
-          'Stop and resolve pending issues before verification'
-        );
-        task.phase = 'verifying';
-        delete task.delivery;
-        break;
-      case 'review':
-        ensure(
-          task.phase === 'review' && task.delivery?.deliveryId === args.deliveryId,
-          'Delivery does not match this review'
-        );
-        task.phase = args.verdict === 'accept' ? 'accepted' : 'stopped';
-        task.note = args.note;
-        break;
-    }
-    return task;
+  private checkInputs(caller: Caller, group: Group, original: DeskTask, args: TaskWrite) {
+    return checkGroupInputs(caller, group, original, args, {
+      stateRoot: this.config.stateRoot,
+      transition: (g, t, a) => groupTransition(g, t, a, this.tasks(), this.drift(g)),
+      project: (c, id) => this.project(c, id),
+      assertCurrent: (t) => this.assertCurrent(t),
+      checkContext: (t) => checkGroupContext(this.config, t)
+    });
   }
-
-  private async checkInputs(caller: Caller, group: Group, original: DeskTask, args: TaskWrite) {
-    const task = this.transition(group, original, args);
-    if (args.verb === 'report') {
-      if (original.action?.kind === 'reconcile' && args.status === 'stopped')
-        ensure(
-          await verificationIdle(this.config.stateRoot),
-          'Verification process group has not stopped',
-          'VERIFICATION_STOP_UNKNOWN'
-        );
-      if (args.status === 'confirmed' && !original.cancelling) {
-        const current = await inspectDesktopInputs(this.config.stateRoot, task);
-        ensure(
-          current.snapshotId === task.baselineSnapshotId,
-          'Input changed during read-only check-in'
-        );
-      }
-      return;
-    }
-    if (task.cancelling || task.phase === 'yielded') return;
-    for (const slot of task.dependsOn) {
-      const dependency = group.tasks.find((t) => t.slot === slot)!;
-      ensure(dependency.phase === 'accepted', 'Waiting for dependency ' + slot);
-      await this.assertCurrent(dependency);
-    }
-    if (args.verb === 'review') return this.assertCurrent(task);
-    await this.checkContext(task);
-    if (args.verb !== 'claim') return;
-    if (task.action?.kind === 'work') {
-      const inputs = await inspectDesktopInputs(this.config.stateRoot, task);
-      ensure(
-        inputs.snapshotId === task.baselineSnapshotId,
-        'Workspace changed after check-in. Review changes before sending',
-        'STALE_INPUT'
-      );
-    }
-    const current = await inspectWorkspace(
-      this.project(caller, task.projectId),
-      'existing',
-      task.spec
-    );
-    ensure(
-      current.repoRoot === task.repoRoot &&
-        current.baselineRef === task.head &&
-        current.workingDirectory === task.workingDirectory,
-      'Workspace or HEAD changed'
-    );
-    if (task.action && ['work', 'feedback'].includes(task.action.kind)) {
-      const pressure = await memoryPressure();
-      ensure(
-        pressure !== 'warning' && pressure !== 'critical',
-        'Memory pressure pauses new desktop work; retry after recovery',
-        'MEMORY_PRESSURE_RETRY'
-      );
-      return workspaceActivity(task.repoRoot);
-    }
-  }
-
   private async write(
     caller: Caller,
     key: string,
     args: TaskWrite,
-    request: Omit<Update, 'group'>
+    request: Omit<Update, 'group'>,
+    signal?: AbortSignal
   ) {
-    const start = this.get(key, caller);
-    const original = start.tasks.find((t) => t.slot === args.slot);
+    let start = this.get(key, caller);
+    let original = start.tasks.find((t) => t.slot === args.slot);
     ensure(original, 'Unknown task', 'TASK_NOT_FOUND');
     const scan =
       (args.verb === 'claim' && !original.cancelling && args.focus === 'clear') ||
@@ -545,9 +553,33 @@ export class DesktopCoordinator {
       this.preparing.add(original.taskId);
     }
     try {
-      const signature = scan ? await this.checkInputs(caller, start, original, args) : undefined;
+      if (scan && original.deferred && args.verb === 'claim') {
+        await this.activate(caller, key, start, original);
+        start = this.get(key, caller);
+        original = start.tasks.find((t) => t.slot === args.slot)!;
+      }
+      const inspected = original;
+      let signature;
+      try {
+        signature = scan ? await this.checkInputs(caller, start, original, args) : undefined;
+      } catch (error) {
+        if (error instanceof ResourceHold && args.verb === 'claim') {
+          await this.commit(async () => {
+            const team = this.get(key, caller);
+            if (!this.closed && team.tasks.includes(inspected))
+              await this.save({
+                group: replaceTask(team, holdTask(inspected, 'claim', error.pressure)),
+                slot: inspected.slot,
+                reason: 'resource-hold'
+              });
+          });
+        }
+        throw error;
+      }
       return await this.commit(async () => {
         this.assertOpen();
+        if (signal?.aborted)
+          throw new BridgeError('REQUEST_ABORTED', 'Worker admission was cancelled');
         const latest = this.get(key, caller);
         const current = latest.tasks.find((t) => t.slot === args.slot)!;
         // Untouched slots retain identity. A newer cancellation or report wins over a stale scan.
@@ -555,7 +587,7 @@ export class DesktopCoordinator {
           !scan || current === original,
           'Task changed during inspection. Read current state before retrying'
         );
-        const task = this.transition(latest, current, args);
+        const task = groupTransition(latest, current, args, this.tasks(), this.drift(latest));
         const group = replaceTask(latest, task);
         await this.save({ ...request, group, slot: task.slot });
         if (args.verb === 'claim' && task.action && ['work', 'feedback'].includes(task.action.kind))
@@ -581,17 +613,8 @@ export class DesktopCoordinator {
       if (scan) this.preparing.delete(original.taskId);
     }
   }
-  private async checkContext(task: DeskTask) {
-    const project = this.config.projects.find((p) => p.id === task.projectId)!;
-    ensure(
-      !task.spec.contextRefs.length ||
-        task.contextHash === (await contextFingerprint(project, task.spec)),
-      'Shared context changed; reconcile this plan before proceeding',
-      'STALE_INPUT'
-    );
-  }
   private async assertCurrent(task: DeskTask) {
-    await this.checkContext(task);
+    await checkGroupContext(this.config, task);
     const actual = await inspectDesktopInputs(this.config.stateRoot, task);
     ensure(
       task.delivery?.snapshotId === actual.snapshotId && !actual.outOfScope.length,
@@ -599,9 +622,17 @@ export class DesktopCoordinator {
       'STALE_DELIVERY'
     );
   }
+  private verificationWaiting = new Set<string>();
+  private verificationTail: Promise<void> = Promise.resolve();
   private verify(group: Group, task: DeskTask) {
     const controller = new AbortController();
-    const done = this.capture(group, task, controller.signal);
+    const start = async () => {
+      this.verificationWaiting.delete(task.taskId);
+      await this.capture(group, task, controller.signal);
+    };
+    if (group.quietMode) this.verificationWaiting.add(task.taskId);
+    const done = group.quietMode ? this.verificationTail.then(start) : start();
+    if (group.quietMode) this.verificationTail = done.catch(() => undefined);
     this.jobs.set(task.taskId, { controller, done });
     void done.then(
       () => this.jobs.delete(task.taskId),
@@ -611,56 +642,10 @@ export class DesktopCoordinator {
     );
   }
   private async capture(group: Group, task: DeskTask, signal: AbortSignal) {
-    const runId = 'run_' + randomUUID();
-    let delivery: DeskTask['delivery'];
-    let completeArtifacts: Artifact[] | undefined;
-    let passed = false;
-    let stopUnconfirmed = false;
-    let note = 'Could not validate the current snapshot';
-    try {
-      const result = await captureDelivery(this.config.stateRoot, task, runId, {
-        stdout: '',
-        stderr: '',
-        result: { source: 'codex-assisted', slot: task.slot },
-        signal
-      });
-      stopUnconfirmed = result.verifications.some((v) => v.stopUnconfirmed);
-      completeArtifacts = result.artifacts;
-      const actual = await inspectDesktopInputs(this.config.stateRoot, task);
-      await this.checkContext(task);
-      const checks = result.verifications;
-      passed =
-        !result.outOfScope.length &&
-        result.snapshotId === actual.snapshotId &&
-        !actual.outOfScope.length &&
-        checks.length === task.spec.verificationIds.length &&
-        checks.every((v) => v.exitCode === 0);
-      note = passed
-        ? 'Review the delivery and its assertions'
-        : 'Verification failed or inputs changed';
-      delivery = {
-        deliveryId: result.deliveryId,
-        snapshotId: result.snapshotId,
-        changed: actual.changed.slice(0, 200),
-        outOfScope: result.outOfScope.slice(0, 200),
-        verifications: checks.map((v) => ({
-          id: v.id,
-          exitCode: v.exitCode,
-          durationMs: v.durationMs,
-          diagnostic: v.exitCode === 0 ? '' : (v.stderr || v.stdout).slice(-1024)
-        })),
-        artifacts: result.artifacts.map(({ artifactId, name, sha256, size }) => ({
-          artifactId,
-          name,
-          sha256,
-          size
-        }))
-      };
-    } catch (error) {
-      stopUnconfirmed ||=
-        error instanceof BridgeError && error.code === 'VERIFICATION_STOP_UNKNOWN';
-      note = error instanceof Error ? error.message : 'Desktop verification failed';
-    }
+    const { delivery, completeArtifacts, passed, hold, stopUnconfirmed, note } =
+      await verifyDesktop(this.config.stateRoot, task, signal, () =>
+        checkGroupContext(this.config, task)
+      );
     await this.commit(async () => {
       const previous = this.groups.get(groupKey(group))!;
       const current = structuredClone(previous.tasks.find((t) => t.taskId === task.taskId)!);
@@ -673,6 +658,24 @@ export class DesktopCoordinator {
           : passed
             ? 'review'
             : 'failed';
+      if (hold && !current.cancelling && !stopUnconfirmed) {
+        const held = holdTask(
+          { ...current, phase: 'stopped' },
+          'verify',
+          hold.pressure,
+          hold.snapshotId
+        );
+        const artifact = completeArtifacts?.find((a) => a.kind === 'verification');
+        if (artifact) held.verificationResume = { snapshotId: hold.snapshotId, artifact };
+        await this.save({
+          group: replaceTask(previous, held),
+          slot: held.slot,
+          reason: 'resource-hold'
+        });
+        return;
+      }
+      if (current.phase === 'cancelled') closeCancellation(current);
+      delete current.verificationResume;
       if (stopUnconfirmed) current.action = reconcile();
       current.note = note;
       if (delivery) current.delivery = delivery;
@@ -686,8 +689,103 @@ export class DesktopCoordinator {
       await this.save({ group: latest, slot: task.slot, reason: 'verification' });
     });
   }
+  private async activate(caller: Caller, key: string, team: Group, task: DeskTask) {
+    for (const slot of task.dependsOn) {
+      const dep = team.tasks.find((t) => t.slot === slot)!;
+      ensure(dep.phase === 'accepted', 'Waiting for dependency ' + slot);
+      await this.assertCurrent(dep);
+    }
+    ensure(!this.drift(team), 'Desktop registration changed', 'CONFIG_MISMATCH');
+    await checkGroupContext(this.config, task);
+    await this.host.serialize(async () => {
+      ensure(
+        !this.busy(task.repoRoot) && !this.host.nativeBusy(task.repoRoot),
+        'Workspace in use',
+        'WORKSPACE_BUSY'
+      );
+      this.reservations.add(task.repoRoot);
+    });
+    try {
+      const project = this.project(caller, task.projectId);
+      const binding = await prepareWorkspace(
+        this.config.stateRoot,
+        project,
+        'existing',
+        task.taskId,
+        task.spec
+      );
+      ensure(
+        binding.baselineRef === task.head &&
+          binding.repoRoot === task.repoRoot &&
+          binding.workingDirectory === task.workingDirectory,
+        'Deferred workspace changed',
+        'STALE_INPUT'
+      );
+      await this.commit(async () => {
+        this.assertOpen();
+        const latest = this.get(key, caller);
+        ensure(latest.tasks.includes(task), 'Task changed during activation');
+        await this.save({
+          group: replaceTask(latest, { ...task, ...binding, deferred: false }),
+          slot: task.slot,
+          reason: 'workspace-ready'
+        });
+      });
+    } finally {
+      this.reservations.delete(task.repoRoot);
+    }
+  }
+  private async resumeWaiting(recover: boolean) {
+    for (const [key, team] of this.groups) {
+      for (const t of team.tasks) {
+        const wait = t.resourceWait;
+        if (!wait || t.phase !== 'waiting_resource' || this.closed) continue;
+        if (!recover && (wait.delayed || Date.now() - Date.parse(wait.since) < 300000)) continue;
+        let task = releaseHold(t);
+        if (!recover || this.drift(team)) {
+          if (wait.delayed) continue;
+          task = { ...t, resourceWait: { ...wait, delayed: true } };
+        } else if (wait.operation === 'verify') {
+          try {
+            const owner = this.config.clients.find((c) => c.id === team.owner);
+            ensure(owner, 'Missing original controller');
+            this.get(key, owner);
+            await checkGroupContext(this.config, t);
+            for (const slot of t.dependsOn)
+              await this.assertCurrent(team.tasks.find((p) => p.slot === slot)!);
+            const actual = await inspectDesktopInputs(this.config.stateRoot, t);
+            ensure(
+              actual.snapshotId === wait.snapshotId && !actual.outOfScope.length,
+              'Workspace changed while waiting',
+              'STALE_INPUT'
+            );
+            task.phase = 'verifying';
+          } catch {
+            task.note = 'Reconcile changed inputs or access before requesting verification again.';
+            task.resourceReady = true;
+          }
+        } else task.resourceReady = true;
+        await this.commit(async () => {
+          const latest = this.groups.get(key)!;
+          if (this.closed || !latest.tasks.includes(t)) return;
+          const group = replaceTask(latest, task);
+          await this.save({
+            group,
+            slot: t.slot,
+            reason: task.resourceWait ? 'resource-delayed' : 'resource-ready'
+          });
+          if (task.phase === 'verifying') this.verify(group, task);
+        });
+        if (recover) return;
+      }
+    }
+  }
   async close() {
     this.closed = true;
+    this.workers.close();
+    for (const signal of this.signals.values()) signal.close();
+    await this.recovery.close();
+    await this.closeInbox?.();
     for (const timeline of this.progress.values()) timeline.close();
     for (const job of this.jobs.values()) job.controller.abort();
     // Stop admission before draining. No completion waits inside the writer queue.

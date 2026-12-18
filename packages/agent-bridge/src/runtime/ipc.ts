@@ -22,7 +22,12 @@ import { ReplayWindow, signReply, verifyRequest } from '../client/authentication
 import { digest } from './journal.js';
 import type { OperationReply } from '../contracts/types.js';
 export type AppPort = {
-  dispatch(callerRef: string, operation: string, args: unknown): Promise<unknown>;
+  dispatch(
+    callerRef: string,
+    operation: string,
+    args: unknown,
+    signal?: AbortSignal
+  ): Promise<unknown>;
   close(): Promise<void>;
   idle(): Promise<void>;
 };
@@ -61,6 +66,9 @@ export async function serveRuntime(
   });
   const server = createServer((socket) => {
     sockets.add(socket);
+    const controller = new AbortController();
+    socket.once('close', () => controller.abort());
+    socket.once('end', () => controller.abort());
     socket.once('close', () => sockets.delete(socket));
     socket.on('error', () => {});
     socket.setTimeout(55000, () => socket.destroy());
@@ -164,7 +172,7 @@ export async function serveRuntime(
             });
             return;
           }
-          const data = await app.dispatch(caller.id, operation, request.args);
+          const data = await app.dispatch(caller.id, operation, request.args, controller.signal);
           reply({
             apiVersion: 'agent-bridge/v1',
             operation,

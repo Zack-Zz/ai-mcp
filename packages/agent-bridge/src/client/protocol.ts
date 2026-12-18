@@ -5,6 +5,9 @@ import type { OperationReply } from '../contracts/types.js';
 export const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 export const OPERATIONS = new Set([
   ...desktopVerbs.map((verb) => `desktop.${verb}`),
+  'worker.take',
+  'worker.status',
+  'worker.report',
   'engine.list',
   'preflight',
   'task.start',

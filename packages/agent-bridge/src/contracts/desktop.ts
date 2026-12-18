@@ -7,6 +7,11 @@ export const desktopVerbs = [
   'create',
   'get',
   'watch',
+  'wait-decision',
+  'ack',
+  'delivery',
+  'finish-decision',
+  'reconcile-notice',
   'claim',
   'report',
   'feedback',
@@ -20,6 +25,9 @@ const base = { groupId: id, coordinatorSessionId: id };
 const write = { ...base, requestId: id, slot: id };
 const plan = {
   ...base,
+  quietMode: z.boolean().optional(),
+  completionPolicy: z.enum(['all-complete', 'dependency-ready', 'exception-only']).optional(),
+  wakeTransport: z.enum(['codex-queue', 'app-server', 'host']).optional(),
   tasks: z
     .array(
       z.strictObject({
@@ -39,7 +47,44 @@ export const desktopCommand = z.discriminatedUnion('verb', [
   z.strictObject({ ...base, verb: z.literal('get') }),
   z.strictObject({
     ...base,
+    verb: z.literal('wait-decision'),
+    afterBatchId: id.optional(),
+    listener: z.boolean().optional(),
+    transport: z.enum(['app-server', 'codex-queue']).optional(),
+    hostWait: z.boolean().optional(),
+    waitMs: z.int().min(0).max(45000).default(0)
+  }),
+  z.strictObject({
+    ...base,
+    verb: z.literal('ack'),
+    requestId: id,
+    batchId: id,
+    notificationId: id.optional()
+  }),
+  z.strictObject({
+    ...base,
+    verb: z.literal('reconcile-notice'),
+    requestId: id,
+    batchId: id,
+    notificationId: id,
+    resolution: z.enum(['received', 'not-sent', 'discarded']),
+    evidenceRef: id,
+    senderStopped: z.literal(true)
+  }),
+  z.strictObject({ ...base, verb: z.literal('finish-decision'), requestId: id, batchId: id }),
+  z.strictObject({
+    ...base,
+    verb: z.literal('delivery'),
+    requestId: id,
+    batchId: id,
+    notificationId: id,
+    transport: z.enum(['app-server', 'codex-queue']).optional(),
+    status: z.enum(['dispatching', 'queued', 'submitted', 'unknown', 'not-sent'])
+  }),
+  z.strictObject({
+    ...base,
     verb: z.literal('watch'),
+    resources: z.boolean().optional(),
     cursor: z.int().nonnegative().default(0),
     waitMs: z.int().min(0).max(45000).default(0)
   }),
@@ -88,7 +133,10 @@ export const desktopCommand = z.discriminatedUnion('verb', [
 ]);
 export type DesktopCommand = z.output<typeof desktopCommand>;
 export type DesktopPlan = Extract<DesktopCommand, { verb: 'create' | 'preflight' }>;
-export type DesktopWrite = Extract<DesktopCommand, { requestId: string }>;
+export type DesktopWrite = Exclude<
+  Extract<DesktopCommand, { requestId: string }>,
+  { batchId: string }
+>;
 export function parseDesktop(operation: string, input: unknown): DesktopCommand {
   if (!input || typeof input !== 'object' || Array.isArray(input) || 'verb' in input)
     throw new BridgeError('INVALID_ARGUMENT', 'Expected desktop operation object');
