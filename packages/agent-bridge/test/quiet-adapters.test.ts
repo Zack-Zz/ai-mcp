@@ -1,3 +1,4 @@
+import pkg from '../package.json' with { type: 'json' };
 import { BridgeError } from '../src/contracts/errors.js';
 import { it, expect, vi } from 'vitest';
 import { sendAgentApi } from '../src/quiet/agentapi.js';
@@ -304,6 +305,7 @@ it('handles a desktop initialize handshake on isolated worker stdio with no cont
     });
     await vi.waitFor(() => expect(body).toContain('2025-11-25'));
     expect(JSON.parse(body)).toHaveProperty('result.protocolVersion', '2025-11-25');
+    expect(JSON.parse(body)).toHaveProperty('result.serverInfo.version', pkg.version);
     body = '';
     send({ jsonrpc: '2.0', method: 'notifications/initialized' });
     send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });

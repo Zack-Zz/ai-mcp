@@ -1,3 +1,4 @@
+import pkg from '../../package.json' with { type: 'json' };
 import { realpath } from 'node:fs/promises';
 import { BridgeError } from '../contracts/errors.js';
 import type {
@@ -190,7 +191,9 @@ export async function launchCodexAppServer(
   });
   const result = (async (): Promise<EngineOutcome> => {
     try {
-      await transport.rpc('initialize', { clientInfo: { name: 'agent_bridge', version: '0.1.0' } });
+      await transport.rpc('initialize', {
+        clientInfo: { name: 'agent_bridge', version: pkg.version }
+      });
       transport.send({ method: 'initialized', params: {} });
       const response = object(
         await transport.rpc(input.sessionId ? 'thread/resume' : 'thread/start', {

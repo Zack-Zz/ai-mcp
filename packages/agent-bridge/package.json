@@ -1,6 +1,6 @@
 {
   "name": "@ai-mcp/agent-bridge",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "description": "Explicit, persistent agent tasks through one CLI, MCP and control API",
   "main": "dist/index.js",

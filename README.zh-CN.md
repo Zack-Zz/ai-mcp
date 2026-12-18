@@ -10,7 +10,7 @@
 - `@ai-mcp/mcp-server`: MCP Server 实现与传输适配器
 - `@ai-mcp/mcp-client`: MCP Client SDK 与 CLI
 - `@ai-mcp/gateway`: MCP Gateway（基于官方 SDK 构建）
-- [`@ai-mcp/agent-bridge`](./packages/agent-bridge/README.md): 通过统一CLI、MCP和控制API管理明确派发的独立持久Agent任务，1.0.0
+- [`@ai-mcp/agent-bridge`](./packages/agent-bridge/README.md): 通过统一CLI、MCP和控制API管理明确派发的独立持久Agent任务，1.0.1
 
 Agent Bridge 是独立能力模块。普通开发与原生子代理沿用既有行为，跨工具
 或独立会话派发需要用户明确要求；见[总体架构](./docs/architecture.md)与

@@ -1,3 +1,4 @@
+import pkg from '../../package.json' with { type: 'json' };
 import { randomUUID } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio, type ServeStdioOptions } from '@modelcontextprotocol/server/stdio';
@@ -156,7 +157,7 @@ async function waitForAssignment(
 }
 export function createQuietMcpServer(client: QuietClient, binding: QuietBinding) {
   const server = new McpServer(
-    { name: 'agent-bridge-worker', version: '1.0.0' },
+    { name: 'agent-bridge-worker', version: pkg.version },
     { capabilities: { tools: {} } }
   );
   const execute = async (

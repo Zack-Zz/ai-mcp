@@ -1,3 +1,4 @@
+import pkg from '../package.json' with { type: 'json' };
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   Client,
@@ -79,6 +80,7 @@ describe('official SDK v2 Bridge serving factories', () => {
     const root = await mkdtemp(join(tmpdir(), 'bridge-mcp-test-'));
     cleanup.push(() => rm(root, { recursive: true, force: true }));
     const client = await stdio('stdio-one', join(root, 'ledger.json'));
+    expect(client.getServerVersion()?.version).toBe(pkg.version);
     expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(expectedNames);
   });
   it('serves two real modern HTTP clients independently', async () => {

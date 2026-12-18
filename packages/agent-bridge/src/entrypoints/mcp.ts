@@ -1,3 +1,4 @@
+import pkg from '../../package.json' with { type: 'json' };
 import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio, type ServeStdioOptions } from '@modelcontextprotocol/server/stdio';
 import { z } from 'zod';
@@ -134,7 +135,7 @@ const tools: Tool[] = [
 
 export function createBridgeMcpServer(port: BridgeMcpPort): McpServer {
   const server = new McpServer(
-    { name: 'agent-bridge', version: '0.1.0' },
+    { name: 'agent-bridge', version: pkg.version },
     { capabilities: { tools: {} } }
   );
   for (const tool of tools) {

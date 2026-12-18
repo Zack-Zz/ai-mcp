@@ -1,3 +1,4 @@
+import pkg from '../package.json' with { type: 'json' };
 import { tmpdir } from 'node:os';
 import { realpath } from 'node:fs/promises';
 import { describe, it, expect } from 'vitest';
@@ -64,6 +65,7 @@ describe('Codex Unix WebSocket protocol', () => {
   it('delivers a tool result only to a thread already loaded on that server', async () => {
     const f = await fixture(true);
     expect(await deliverCodex(f.socket, 'thread', 'group', 'batch')).toEqual({ turnId: 'turn_1' });
+    expect(f.calls[0]?.params.clientInfo).toMatchObject({ version: pkg.version });
     expect(f.calls.map((c) => c.method)).toEqual([
       'initialize',
       'initialized',

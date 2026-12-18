@@ -7,19 +7,19 @@
 会话。服务保存任务、精确 session ID、运行日志、工作区基线和交付产物。
 ai-code 的 `ai-agent-delegation` 插件负责明确派发、交接与结果验收。
 
-版本：1.0.0。Node >=22.16；本轮实际验证 macOS。普通开发仍沿用当前
+版本：1.0.1。Node >=22.16；本轮实际验证 macOS。普通开发仍沿用当前
 会话/原生子代理。仅在用户明确交给其他工具或另一个独立会话时派发。
 [设计](https://github.com/Zack-Zz/ai-mcp/blob/agent-bridge/v1.0.0/docs/modules/agent-bridge.md)与[实现证据](https://github.com/Zack-Zz/ai-mcp/blob/agent-bridge/v1.0.0/docs/reviews/2026-10-08-agent-bridge-implementation.md)
 分别记录契约和验证边界。
 
 ## 构建与受控配置
 
-从 [Agent Bridge 1.0.0 的 GitHub Release](https://github.com/Zack-Zz/ai-mcp/releases/tag/agent-bridge/v1.0.0)
-下载 `ai-mcp-agent-bridge-1.0.0.tgz` 和 `SHA256SUMS`，在下载目录执行以下操作。
+从 [Agent Bridge 1.0.1 的 GitHub Release](https://github.com/Zack-Zz/ai-mcp/releases/tag/agent-bridge/v1.0.1)
+下载 `ai-mcp-agent-bridge-1.0.1.tgz` 和 `SHA256SUMS`，在下载目录执行以下操作。
 macOS 上先核对摘要，通过后再安装。
 
 ```sh
-shasum -a 256 -c SHA256SUMS && npm install --global ./ai-mcp-agent-bridge-1.0.0.tgz
+shasum -a 256 -c SHA256SUMS && npm install --global ./ai-mcp-agent-bridge-1.0.1.tgz
 agent-bridge --help
 ```
 

@@ -120,7 +120,18 @@ async function lockBinding(key: string) {
           // Current names include the owner PID. Opening a file during concurrent
           // release can otherwise observe nlink=0. Only legacy names require a read.
           const pid = /^owner-([1-9][0-9]*)-[0-9a-f]{8}-/.exec(known)?.[1];
-          const owner = Number(pid ?? (await readPrivate(join(lock, known))));
+          const owner = Number(
+            pid ??
+              (await readPrivate(join(lock, known)).catch(async (error: unknown) => {
+                if (error instanceof BridgeError && error.code === 'STATE_UNSAFE') {
+                  // Another cleaner can unlink an opened legacy generation before fstat.
+                  // Retry only when that exact filename has disappeared. Existing unsafe
+                  // files, links and permissions must still fail the private-state check.
+                  await lstat(join(lock, known));
+                }
+                throw error;
+              }))
+          );
           if (Number.isInteger(owner) && owner > 0) {
             try {
               process.kill(owner, 0);

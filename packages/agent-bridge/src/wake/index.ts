@@ -1,3 +1,4 @@
+import pkg from '../../package.json' with { type: 'json' };
 import { lstat, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute } from 'node:path';
 import { BridgeError } from '../contracts/errors.js';
@@ -88,7 +89,7 @@ export async function deliverCodex(
       void (async () => {
         try {
           await rpc('initialize', {
-            clientInfo: { name: 'agent_bridge_events', version: '1.0.0' }
+            clientInfo: { name: 'agent_bridge_events', version: pkg.version }
           });
           ws.send(JSON.stringify({ method: 'initialized', params: {} }));
           let cursor: unknown = undefined,

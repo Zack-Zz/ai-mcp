@@ -1,3 +1,4 @@
+import pkg from '../package.json' with { type: 'json' };
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -72,6 +73,9 @@ describe('Codex app-server owned lifecycle', () => {
       args: ['app-server', '--listen', 'stdio://'],
       bridge: false,
       sandbox: false
+    });
+    expect(log.find((x) => x.method === 'initialize')?.params).toMatchObject({
+      clientInfo: { version: pkg.version }
     });
     const start = log.find((x) => x.method === 'thread/start')!;
     expect(start.params).toEqual({

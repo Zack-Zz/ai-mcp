@@ -82,3 +82,57 @@ it.each(['current', 'legacy'])(
     expect(await fs.readFile(join(lock, successor), 'utf8')).toBe(String(process.pid));
   }
 );
+
+it.each(['owner', 'legacy'])(
+  'retries when a legacy %s generation is unlinked after opening it',
+  async (format) => {
+    const pid = await deadPid();
+    const stale = format === 'owner' ? 'owner' : name('legacy', pid);
+    await owner(stale, pid);
+    const open = fs.open;
+    let removed = false;
+    vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+      const file = await open(...args);
+      if (String(args[0]) === join(lock, stale) && !removed) {
+        removed = true;
+        await fs.unlink(join(lock, stale));
+        await fs.rmdir(lock);
+      }
+      return file;
+    });
+    await expect(hook()).resolves.toBeUndefined();
+    expect(removed).toBe(true);
+    expect((await fs.readdir(root)).filter((n) => n.endsWith('.submit'))).toHaveLength(1);
+    expect(
+      (await fs.readdir(root)).filter((n) => n.endsWith('.lock') || n.includes('.candidate-'))
+    ).toEqual([]);
+  }
+);
+it.each(['permissions', 'hardlink'])('rejects an unsafe legacy holder with %s', async (unsafe) => {
+  const filename = name('legacy', process.pid);
+  await owner(filename, process.pid);
+  const path = join(lock, filename);
+  if (unsafe === 'permissions') await fs.chmod(path, 0o644);
+  else await fs.link(path, join(root, 'alias'));
+  await expect(hook()).rejects.toMatchObject({ code: 'STATE_UNSAFE' });
+  expect(await fs.readFile(path, 'utf8')).toBe(String(process.pid));
+});
+
+it('does not suppress an unsafe replacement reusing the same legacy filename', async () => {
+  const stale = name('legacy', await deadPid());
+  await owner(stale, process.pid);
+  const open = fs.open;
+  let replaced = false;
+  vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+    const file = await open(...args);
+    if (String(args[0]) === join(lock, stale) && !replaced) {
+      replaced = true;
+      await fs.unlink(join(lock, stale));
+      await fs.writeFile(join(lock, stale), String(process.pid), { mode: 0o644 });
+    }
+    return file;
+  });
+  await expect(hook()).rejects.toMatchObject({ code: 'STATE_UNSAFE' });
+  expect(replaced).toBe(true);
+  expect((await fs.stat(join(lock, stale))).mode & 0o077).not.toBe(0);
+});

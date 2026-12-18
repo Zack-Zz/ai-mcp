@@ -30,6 +30,7 @@ it('packs a clean executable release without source, tests or stale chunks', asy
     ) as Array<{
       files: Array<{ path: string }>;
       filename: string;
+      version: string;
     }>;
     const paths = record!.files.map((file) => file.path);
     expect(paths).toContain('LICENSE');
@@ -43,7 +44,11 @@ it('packs a clean executable release without source, tests or stale chunks', asy
       )
     ).toBe(true);
     const metadata = JSON.parse(await readFile(join(target, 'package.json'), 'utf8'));
-    expect(metadata.version).toBe('1.0.0');
+    const expected = JSON.parse(await readFile(join(source, 'package.json'), 'utf8')).version;
+    expect(metadata.version).toBe(expected);
+    expect(record!.version).toBe(expected);
+    expect(record!.filename).toBe(`ai-mcp-agent-bridge-${expected}.tgz`);
+    expect(await readFile(join(target, 'README.md'), 'utf8')).toContain(record!.filename);
     const help = await run(process.execPath, [
       join(target, metadata.bin['agent-bridge']),
       '--help'
